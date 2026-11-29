@@ -4,7 +4,7 @@ export type CustomRepeatMode = 'interval' | 'weekdays';
 
 export type TimerMode = 'stopwatch' | 'target';
 
-export type ViewTab = 'today' | 'revisions' | 'analytics' | 'history';
+export type ViewTab = 'today' | 'timetable' | 'revisions' | 'analytics' | 'history';
 
 export type LeetCodeDifficulty = 'Easy' | 'Medium' | 'Hard';
 
@@ -26,6 +26,50 @@ export interface StudyTask {
   skippedDates: string[]; // YYYY-MM-DD dates explicitly skipped/dismissed
   createdAt: string;
   archived?: boolean;
+  source?: 'manual' | 'timetable'; // 'timetable' when auto-generated from Sem II timetable
+  courseCode?: string; // e.g. '26CS632' for timetable subjects
+  classTopics?: Record<string, string>; // YYYY-MM-DD -> topic taught in class on that day
+  scheduledDates?: string[]; // Explicit YYYY-MM-DD dates generated when user marks a class Attended
+}
+
+export type AttendanceStatus = 'attended' | 'absent' | 'cancelled';
+
+export interface AttendanceRecord {
+  id: string;
+  date: string; // YYYY-MM-DD
+  slotId: string; // TimetableSlot.id or manual-<id>
+  subjectCode: string; // TimetableSubject.code
+  status: AttendanceStatus;
+  updatedAt: string; // ISO timestamp
+}
+
+export interface TimetableSubject {
+  code: string; // e.g. '26CS632'
+  name: string; // e.g. 'Distributed Systems'
+  shortName: string; // Compact label for timetable grid cells
+  faculty?: string;
+  labAssist?: string;
+  color: string; // Unique hex color per subject
+  autoCreateTasks: boolean; // Automatically generate "Learn today's topic & make notes" task when attended
+  defaultTargetMinutes: number; // Default 30m review target (flexible to extend)
+}
+
+export interface TimetableSlot {
+  id: string;
+  dayOfWeek: number; // 1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat
+  startSlot: number; // 2..10 matching college slot numbers
+  endSlot: number; // >= startSlot (e.g. 4..5 for 2-slot lab)
+  subjectCode: string; // Links to TimetableSubject.code or 'MENTORING'
+  label?: string; // Optional override for non-subject entries (e.g. Mentoring)
+  room?: string;
+  isLab?: boolean;
+}
+
+export interface TimetableConfig {
+  semesterLabel: string;
+  advisor: string;
+  subjects: TimetableSubject[];
+  slots: TimetableSlot[];
 }
 
 export interface StudySession {

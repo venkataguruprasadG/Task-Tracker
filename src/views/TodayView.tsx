@@ -1,6 +1,8 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertCircle,
+  BookOpen,
+  CalendarDays,
   Check,
   CheckCircle2,
   Circle,
@@ -17,10 +19,13 @@ import {
 } from 'lucide-react';
 import {
   ActiveTimerState,
+  AttendanceRecord,
+  AttendanceStatus,
   LeetCodeProblem,
   StudySession,
   StudyTask,
   TimerMode,
+  TimetableConfig,
 } from '../types/study';
 import {
   allocateSessionSeconds,
@@ -36,7 +41,9 @@ import {
   getMissedDatesForTask,
   getNextRevisionInterval,
   getNextScheduledDate,
+  getOffsetDateKey,
   getTaskColor,
+  getWeekdayOfDateKey,
   isLeetCodeTask,
   isRecurringTask,
   isTaskScheduledOnDate,
@@ -46,11 +53,21 @@ import {
   DailyProgressTaskItem,
   DailyProgressWidget,
 } from '../components/DailyProgressWidget';
+import {
+  calculateOverallAttendance,
+  calculateSubjectAttendance,
+  formatClassSlotsSummary,
+  formatSlotTimeRange,
+  getDayTimetableSlots,
+  getSlotsForSubjectOnDay,
+} from '../utils/timetable';
 
 interface TodayViewProps {
   tasks: StudyTask[];
   sessions: StudySession[];
   leetcodeProblems: LeetCodeProblem[];
+  timetable: TimetableConfig;
+  attendanceRecords: AttendanceRecord[];
   selectedTaskId: string;
   selectedForDate: string;
   activeRevisionProblem: LeetCodeProblem | null;
@@ -69,11 +86,23 @@ interface TodayViewProps {
   onToggleCompleteDate: (taskId: string, dateKey: string) => void;
   onTogglePauseTask: (taskId: string) => void;
   onSkipMissedDates: (taskId: string, dateKeys: string[]) => void;
+  onMarkClassAttendance: (
+    dateKey: string,
+    slotId: string,
+    subjectCode: string,
+    status: AttendanceStatus | null
+  ) => void;
+  onMarkAllDayAttended: (
+    dateKey: string,
+    slotsToMark: { slotId: string; subjectCode: string }[]
+  ) => void;
+  onUpdateClassTopic: (taskId: string, dateKey: string, topic: string) => void;
   onReviewProblem: (problemId: string, solvedSolo: boolean) => void;
   onOpenNewTask: () => void;
   onOpenEditTask: (task: StudyTask) => void;
   onDeleteTask: (taskId: string) => void;
   onOpenManualLog: (taskId: string, forDate?: string) => void;
+  onOpenTimetable: () => void;
   onEnterMiniMode: () => void;
   isElectron: boolean;
 }
@@ -82,6 +111,8 @@ export const TodayView: React.FC<TodayViewProps> = ({
   tasks,
   sessions,
   leetcodeProblems,
+  timetable,
+  attendanceRecords,
   selectedTaskId,
   selectedForDate,
   activeRevisionProblem,
@@ -100,17 +131,25 @@ export const TodayView: React.FC<TodayViewProps> = ({
   onToggleCompleteDate,
   onTogglePauseTask,
   onSkipMissedDates,
+  onMarkClassAttendance,
+  onMarkAllDayAttended,
+  onUpdateClassTopic,
   onReviewProblem,
   onOpenNewTask,
   onOpenEditTask,
   onDeleteTask,
   onOpenManualLog,
+  onOpenTimetable,
   onEnterMiniMode,
   isElectron,
 }) => {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [confirmSkipTaskId, setConfirmSkipTaskId] = useState<string | null>(null);
+  const [editingTopicTaskId, setEditingTopicTaskId] = useState<string | null>(null);
+  const [topicDraft, setTopicDraft] = useState<string>('');
   const todayKey = getDateKey();
+  const todayWeekday = new Date().getDay();
+  const [checkInDateKey, setCheckInDateKey] = useState<string>(todayKey);
 
   const todayFormatted = new Date().toLocaleDateString('en-US', {
     weekday: 'long',
@@ -218,13 +257,106 @@ export const TodayView: React.FC<TodayViewProps> = ({
     [tasks, todayKey]
   );
 
+  const scheduledTodayClassTasks = useMemo(() => {
+    return scheduledTodayHabits
+      .filter((t) => t.source === 'timetable')
+      .sort((a, b) => {
+        const aSlots = getSlotsForSubjectOnDay(
+          a.courseCode || a.category,
+          todayWeekday,
+          timetable.slots
+        );
+        const bSlots = getSlotsForSubjectOnDay(
+          b.courseCode || b.category,
+          todayWeekday,
+          timetable.slots
+        );
+        const aStart = aSlots[0]?.startSlot ?? 99;
+        const bStart = bSlots[0]?.startSlot ?? 99;
+        return aStart - bStart;
+      });
+  }, [scheduledTodayHabits, todayWeekday, timetable.slots]);
+
+  const scheduledTodayPersonalHabits = useMemo(
+    () => scheduledTodayHabits.filter((t) => t.source !== 'timetable'),
+    [scheduledTodayHabits]
+  );
+
+  // Show manual habits that are off today or paused, plus any explicitly paused timetable subjects
   const offOrPausedHabits = useMemo(
     () =>
       tasks.filter(
-        (t) => !t.archived && isRecurringTask(t) && !isTaskScheduledOnDate(t, todayKey)
+        (t) =>
+          !t.archived &&
+          isRecurringTask(t) &&
+          !isTaskScheduledOnDate(t, todayKey) &&
+          (t.source !== 'timetable' || Boolean(t.paused))
       ),
     [tasks, todayKey]
   );
+
+  const hasAnyActiveTimetableSubjects = useMemo(
+    () => timetable.subjects.some((s) => s.autoCreateTasks),
+    [timetable.subjects]
+  );
+
+  // Class attendance check-in data (for Today or optional Yesterday catch-up)
+  const subjectByCode = useMemo(() => {
+    const map = new Map(timetable.subjects.map((s) => [s.code, s]));
+    return map;
+  }, [timetable.subjects]);
+
+  const checkInWeekday = getWeekdayOfDateKey(checkInDateKey);
+  const checkInSlots = useMemo(
+    () => getDayTimetableSlots(checkInWeekday, timetable.slots),
+    [checkInWeekday, timetable.slots]
+  );
+
+  const todayTimetableSlots = useMemo(
+    () => getDayTimetableSlots(todayWeekday, timetable.slots),
+    [todayWeekday, timetable.slots]
+  );
+
+  const mondayPreviewSlots = useMemo(
+    () => getDayTimetableSlots(1, timetable.slots),
+    [timetable.slots]
+  );
+
+  const yesterdayKey = getOffsetDateKey(-1);
+  const yesterdayWeekday = getWeekdayOfDateKey(yesterdayKey);
+  const yesterdayHasClasses = useMemo(
+    () => getDayTimetableSlots(yesterdayWeekday, timetable.slots).length > 0,
+    [yesterdayWeekday, timetable.slots]
+  );
+
+  const attendanceByDateAndSlot = useMemo(() => {
+    const map = new Map<string, AttendanceStatus>();
+    for (const r of attendanceRecords) {
+      map.set(`${r.date}__${r.slotId}`, r.status);
+    }
+    return map;
+  }, [attendanceRecords]);
+
+  const overallAttendance = useMemo(
+    () => calculateOverallAttendance(attendanceRecords),
+    [attendanceRecords]
+  );
+
+  const subjectAttendanceMap = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof calculateSubjectAttendance>>();
+    for (const s of timetable.subjects) {
+      map.set(s.code, calculateSubjectAttendance(s.code, attendanceRecords));
+    }
+    return map;
+  }, [timetable.subjects, attendanceRecords]);
+
+  const unmarkedTrackableCheckInSlots = useMemo(() => {
+    return checkInSlots.filter(
+      (slot) =>
+        subjectByCode.has(slot.subjectCode) &&
+        !attendanceByDateAndSlot.has(`${checkInDateKey}__${slot.id}`)
+    );
+  }, [checkInSlots, subjectByCode, attendanceByDateAndSlot, checkInDateKey]);
 
   const oneTimeTasks = useMemo(
     () => tasks.filter((t) => t.repeat === 'once' && !t.archived),
@@ -342,7 +474,14 @@ export const TodayView: React.FC<TodayViewProps> = ({
     const streak = taskStreakMap.get(task.id) || 0;
     const missedCountForThis = missedDaysCountByTask.get(task.id) || 0;
     const isLc = isLeetCodeTask(task);
+    const isTimetable = task.source === 'timetable';
     const taskColor = getTaskColor(task);
+    const todaySlots = isTimetable
+      ? getSlotsForSubjectOnDay(task.courseCode || task.category, todayWeekday, timetable.slots)
+      : [];
+    const todaySlotSummary = isTimetable ? formatClassSlotsSummary(todaySlots) : '';
+    const todayClassTopic = task.classTopics?.[todayKey] || '';
+    const isEditingTopic = editingTopicTaskId === task.id;
 
     return (
       <div
@@ -379,8 +518,22 @@ export const TodayView: React.FC<TodayViewProps> = ({
                 <span
                   className="w-2.5 h-2.5 rounded-full shrink-0"
                   style={{ backgroundColor: taskColor }}
-                  title={task.repeat === 'daily' ? 'Habit line color' : 'Default one-time color'}
+                  title={
+                    isTimetable
+                      ? 'Subject color'
+                      : isRecurringTask(task)
+                      ? 'Habit line color'
+                      : 'Default one-time color'
+                  }
                 />
+                {isTimetable && task.courseCode && (
+                  <span
+                    className="text-xs font-mono tabular-nums font-semibold"
+                    style={{ color: taskColor }}
+                  >
+                    {task.courseCode}
+                  </span>
+                )}
                 <span
                   className={`text-sm font-medium ${
                     isDoneToday
@@ -398,14 +551,34 @@ export const TodayView: React.FC<TodayViewProps> = ({
               </div>
 
               <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 mt-0.5 flex-wrap">
-                <span>{task.category}</span>
-                <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
-                  ·
-                </span>
-                <span className="inline-flex items-center gap-1">
-                  {isRecurringTask(task) && <Repeat className="w-3 h-3" />}
-                  <span>{formatScheduleLabel(task)}</span>
-                </span>
+                {isTimetable ? (
+                  <>
+                    <span className="font-medium text-teal-700 dark:text-teal-400">
+                      Learn today&apos;s topic &amp; make notes
+                    </span>
+                    {todaySlotSummary && (
+                      <>
+                        <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                          ·
+                        </span>
+                        <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                          {todaySlotSummary}
+                        </span>
+                      </>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <span>{task.category}</span>
+                    <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                      ·
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      {isRecurringTask(task) && <Repeat className="w-3 h-3" />}
+                      <span>{formatScheduleLabel(task)}</span>
+                    </span>
+                  </>
+                )}
                 <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
                   ·
                 </span>
@@ -443,6 +616,68 @@ export const TodayView: React.FC<TodayViewProps> = ({
                   </>
                 )}
               </div>
+
+              {/* Inline Class Topic Capture for Timetable Subjects */}
+              {isTimetable && (
+                <div className="mt-1.5">
+                  {isEditingTopic ? (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        onUpdateClassTopic(task.id, todayKey, topicDraft.trim());
+                        setEditingTopicTaskId(null);
+                      }}
+                      className="flex items-center gap-1.5 max-w-md"
+                    >
+                      <input
+                        type="text"
+                        autoFocus
+                        value={topicDraft}
+                        onChange={(e) => setTopicDraft(e.target.value)}
+                        placeholder="What topic was taught in today's class?"
+                        className="flex-1 bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-md px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none"
+                      />
+                      <button
+                        type="submit"
+                        className="px-2.5 py-1 bg-teal-700 hover:bg-teal-600 text-white text-[11px] font-medium rounded-md cursor-pointer shrink-0"
+                      >
+                        Save
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingTopicTaskId(null)}
+                        className="px-2 py-1 text-[11px] text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer shrink-0"
+                      >
+                        Cancel
+                      </button>
+                    </form>
+                  ) : todayClassTopic ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTopicDraft(todayClassTopic);
+                        setEditingTopicTaskId(task.id);
+                      }}
+                      className="text-xs text-slate-700 dark:text-slate-300 hover:text-teal-700 dark:hover:text-teal-400 transition-colors cursor-pointer text-left"
+                      title="Click to edit today's class topic"
+                    >
+                      <span className="text-slate-400 dark:text-slate-500">Today&apos;s topic: </span>
+                      <span className="font-medium">{todayClassTopic}</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTopicDraft('');
+                        setEditingTopicTaskId(task.id);
+                      }}
+                      className="text-[11px] text-slate-400 dark:text-slate-500 hover:text-teal-700 dark:hover:text-teal-400 transition-colors cursor-pointer"
+                    >
+                      + Note topic taught in today&apos;s class
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Subtle Inline Progress */}
@@ -509,36 +744,38 @@ export const TodayView: React.FC<TodayViewProps> = ({
             <Edit2 className="w-3.5 h-3.5" />
           </button>
 
-          {confirmDeleteId === task.id ? (
-            <div className="flex items-center gap-1 pl-1">
+          {!isTimetable && (
+            confirmDeleteId === task.id ? (
+              <div className="flex items-center gap-1 pl-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onDeleteTask(task.id);
+                    setConfirmDeleteId(null);
+                  }}
+                  className="px-2 py-1 bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-medium rounded cursor-pointer"
+                >
+                  Delete
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteId(null)}
+                  className="px-2 py-1 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[11px] rounded cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
               <button
                 type="button"
-                onClick={() => {
-                  onDeleteTask(task.id);
-                  setConfirmDeleteId(null);
-                }}
-                className="px-2 py-1 bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-medium rounded cursor-pointer"
+                onClick={() => setConfirmDeleteId(task.id)}
+                className="p-1.5 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+                title="Delete task"
+                aria-label={`Delete ${task.title}`}
               >
-                Delete
+                <Trash2 className="w-3.5 h-3.5" />
               </button>
-              <button
-                type="button"
-                onClick={() => setConfirmDeleteId(null)}
-                className="px-2 py-1 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[11px] rounded cursor-pointer"
-              >
-                Cancel
-              </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setConfirmDeleteId(task.id)}
-              className="p-1.5 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
-              title="Delete task"
-              aria-label={`Delete ${task.title}`}
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-            </button>
+            )
           )}
         </div>
       </div>
@@ -904,6 +1141,22 @@ export const TodayView: React.FC<TodayViewProps> = ({
                               : `Target ${formatMinutesCompact(totalTargetMinutes)} (${dueDaysCount} × ${formatMinutesCompact(task.targetMinutes)})`}
                           </span>
                         </div>
+
+                        {task.classTopics &&
+                          (() => {
+                            const topics = missedDates
+                              .map((d) => task.classTopics?.[d])
+                              .filter((t): t is string => Boolean(t && t.trim()));
+                            if (topics.length === 0) return null;
+                            return (
+                              <p className="text-xs text-slate-600 dark:text-slate-300 mt-1">
+                                <span className="text-slate-400 dark:text-slate-500">
+                                  Missed {topics.length === 1 ? 'topic' : 'topics'}:{' '}
+                                </span>
+                                <span className="font-medium">{topics.join(' · ')}</span>
+                              </p>
+                            );
+                          })()}
                       </div>
 
                       {totalSecs > 0 && (
@@ -1002,11 +1255,348 @@ export const TodayView: React.FC<TodayViewProps> = ({
         </section>
       )}
 
+      {/* Today's Classes & Attendance Check-In */}
+      {timetable.slots.length > 0 && (
+        <section className="space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
+              <CalendarDays className="w-4 h-4 text-teal-600 dark:text-teal-400 shrink-0" />
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                {checkInDateKey === todayKey
+                  ? "Today's Classes & Attendance"
+                  : `${formatReadableDate(checkInDateKey)}'s Classes & Attendance`}
+              </h2>
+              {overallAttendance.percentage !== null && (
+                <>
+                  <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                    ·
+                  </span>
+                  <span
+                    className={`text-xs font-mono tabular-nums font-medium ${
+                      overallAttendance.isSafe
+                        ? 'text-teal-700 dark:text-teal-400'
+                        : 'text-amber-700 dark:text-amber-400'
+                    }`}
+                  >
+                    Overall {overallAttendance.percentage}% ({overallAttendance.attended}/
+                    {overallAttendance.conducted})
+                  </span>
+                </>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2.5 flex-wrap">
+              {yesterdayHasClasses && (
+                <div className="inline-flex items-center p-0.5 bg-slate-100 dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-lg text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setCheckInDateKey(todayKey)}
+                    className={`px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      checkInDateKey === todayKey
+                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                        : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    Today
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCheckInDateKey(yesterdayKey)}
+                    className={`px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                      checkInDateKey === yesterdayKey
+                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                        : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    Yesterday
+                  </button>
+                </div>
+              )}
+
+              {unmarkedTrackableCheckInSlots.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onMarkAllDayAttended(
+                      checkInDateKey,
+                      unmarkedTrackableCheckInSlots.map((s) => ({
+                        slotId: s.id,
+                        subjectCode: s.subjectCode,
+                      }))
+                    )
+                  }
+                  className="inline-flex items-center gap-1 px-2.5 py-1 bg-teal-50 hover:bg-teal-100 dark:bg-teal-500/15 dark:hover:bg-teal-500/25 text-teal-800 dark:text-teal-300 border border-teal-200 dark:border-teal-500/35 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  <span>Attended All</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={onOpenTimetable}
+                className="text-xs font-medium text-teal-700 dark:text-teal-400 hover:underline cursor-pointer whitespace-nowrap"
+              >
+                Full Timetable
+              </button>
+            </div>
+          </div>
+
+          {checkInSlots.length > 0 ? (
+            <div className="bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl divide-y divide-slate-100 dark:divide-slate-800/80 overflow-hidden">
+              {checkInSlots.map((slot) => {
+                const subj = subjectByCode.get(slot.subjectCode);
+                const status = attendanceByDateAndSlot.get(`${checkInDateKey}__${slot.id}`) || null;
+                const stats = subj ? subjectAttendanceMap.get(subj.code) : undefined;
+                const slotColor = subj?.color || '#64748B';
+                const timeRange = formatSlotTimeRange(slot.startSlot, slot.endSlot);
+
+                return (
+                  <div
+                    key={slot.id}
+                    className={`px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors ${
+                      status === 'attended'
+                        ? 'bg-teal-50/35 dark:bg-teal-950/15'
+                        : status === 'absent'
+                        ? 'bg-amber-50/35 dark:bg-amber-950/10'
+                        : ''
+                    }`}
+                  >
+                    <div className="flex items-start gap-3 min-w-0 flex-1">
+                      <span
+                        className="mt-1.5 w-2.5 h-2.5 rounded-full shrink-0"
+                        style={{ backgroundColor: slotColor }}
+                      />
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                            {timeRange}
+                          </span>
+                          <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                            ·
+                          </span>
+                          <span
+                            className="text-xs font-mono tabular-nums font-semibold"
+                            style={{ color: slotColor }}
+                          >
+                            {slot.subjectCode === 'MENTORING' ? 'Mentoring' : slot.subjectCode}
+                          </span>
+                          <span className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                            {subj?.name || slot.label || slot.subjectCode}
+                          </span>
+                          {slot.isLab && (
+                            <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                              · Lab
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 flex-wrap">
+                          {slot.room && <span>{slot.room}</span>}
+                          {subj && stats && (
+                            <>
+                              {slot.room && (
+                                <span
+                                  aria-hidden="true"
+                                  className="text-slate-300 dark:text-slate-600"
+                                >
+                                  ·
+                                </span>
+                              )}
+                              {stats.conducted > 0 && stats.percentage !== null ? (
+                                <>
+                                  <span
+                                    className={`font-mono tabular-nums font-medium ${
+                                      stats.isSafe
+                                        ? 'text-teal-700 dark:text-teal-400'
+                                        : 'text-amber-700 dark:text-amber-400'
+                                    }`}
+                                  >
+                                    Attendance {stats.percentage}% ({stats.attended}/
+                                    {stats.conducted})
+                                  </span>
+                                  <span
+                                    aria-hidden="true"
+                                    className="text-slate-300 dark:text-slate-600"
+                                  >
+                                    ·
+                                  </span>
+                                  <span className="font-mono tabular-nums">
+                                    {stats.isSafe
+                                      ? stats.safeToMiss > 0
+                                        ? `Safe to miss ${stats.safeToMiss}`
+                                        : 'On 75% safe line'
+                                      : `Need ${stats.neededFor75} for 75%`}
+                                  </span>
+                                </>
+                              ) : (
+                                <span>Mark Attended to calculate attendance &amp; create 30m task</span>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {subj ? (
+                      <div className="flex items-center gap-1.5 pl-5.5 sm:pl-0 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onMarkClassAttendance(
+                              checkInDateKey,
+                              slot.id,
+                              subj.code,
+                              status === 'attended' ? null : 'attended'
+                            )
+                          }
+                          aria-pressed={status === 'attended'}
+                          className={`inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
+                            status === 'attended'
+                              ? 'bg-teal-700 dark:bg-teal-600 border-teal-700 dark:border-teal-600 text-white'
+                              : 'bg-white dark:bg-[#0D1117] border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-teal-300 hover:text-teal-800 dark:hover:text-teal-300'
+                          }`}
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          <span>Attended</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onMarkClassAttendance(
+                              checkInDateKey,
+                              slot.id,
+                              subj.code,
+                              status === 'absent' ? null : 'absent'
+                            )
+                          }
+                          aria-pressed={status === 'absent'}
+                          className={`px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
+                            status === 'absent'
+                              ? 'bg-amber-600 dark:bg-amber-600 border-amber-600 text-white'
+                              : 'bg-white dark:bg-[#0D1117] border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:border-amber-300 hover:text-amber-800 dark:hover:text-amber-300'
+                          }`}
+                        >
+                          Missed
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onMarkClassAttendance(
+                              checkInDateKey,
+                              slot.id,
+                              subj.code,
+                              status === 'cancelled' ? null : 'cancelled'
+                            )
+                          }
+                          aria-pressed={status === 'cancelled'}
+                          title="Class cancelled or holiday — excluded from attendance"
+                          className={`px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
+                            status === 'cancelled'
+                              ? 'bg-slate-700 dark:bg-slate-600 border-slate-700 dark:border-slate-600 text-white'
+                              : 'bg-white dark:bg-[#0D1117] border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                          }`}
+                        >
+                          No Class
+                        </button>
+                      </div>
+                    ) : (
+                      <span className="text-xs text-slate-400 dark:text-slate-500 pl-5.5 sm:pl-0 shrink-0">
+                        Advising
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl px-5 py-4 space-y-2">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  No college classes scheduled today. Attendance check-in unlocks automatically Monday–Friday.
+                </span>
+                <button
+                  type="button"
+                  onClick={onOpenTimetable}
+                  className="text-xs font-medium text-teal-700 dark:text-teal-400 hover:underline whitespace-nowrap cursor-pointer self-start sm:self-auto"
+                >
+                  Open Timetable &amp; Attendance
+                </button>
+              </div>
+              {mondayPreviewSlots.length > 0 && (
+                <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-2 flex-wrap">
+                  <span className="font-medium text-slate-600 dark:text-slate-300">
+                    Next up (Monday):
+                  </span>
+                  {mondayPreviewSlots.map((slot, idx) => {
+                    const subj = subjectByCode.get(slot.subjectCode);
+                    return (
+                      <React.Fragment key={slot.id}>
+                        {idx > 0 && (
+                          <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                            ·
+                          </span>
+                        )}
+                        <span className="inline-flex items-center gap-1.5">
+                          <span
+                            className="w-2 h-2 rounded-full shrink-0"
+                            style={{ backgroundColor: subj?.color || '#64748B' }}
+                          />
+                          <span>
+                            {subj?.shortName || slot.label}
+                            {slot.isLab ? ' Lab' : ''}
+                          </span>
+                        </span>
+                      </React.Fragment>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Today's Class Topics (Generated Immediately When You Mark Classes Attended) */}
+      {hasAnyActiveTimetableSubjects &&
+        (scheduledTodayClassTasks.length > 0 || todayTimetableSlots.length > 0) && (
+          <section className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <BookOpen className="w-4 h-4 text-teal-600 dark:text-teal-400 shrink-0" />
+                <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  Today&apos;s Class Topics
+                </h2>
+                {scheduledTodayClassTasks.length > 0 && (
+                  <span className="text-xs font-mono tabular-nums text-teal-700 dark:text-teal-400 font-medium">
+                    {scheduledTodayClassTasks.length}
+                  </span>
+                )}
+              </div>
+              <span className="text-xs text-slate-500 dark:text-slate-400">
+                Learn today&apos;s topic &amp; make notes (30m default, flexible)
+              </span>
+            </div>
+
+            {scheduledTodayClassTasks.length > 0 ? (
+              <div className="bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl divide-y divide-slate-100 dark:divide-slate-800/80 overflow-hidden">
+                {scheduledTodayClassTasks.map(renderTaskRow)}
+              </div>
+            ) : (
+              <div className="bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl px-5 py-4 text-xs text-slate-500 dark:text-slate-400">
+                Select <span className="font-medium text-slate-700 dark:text-slate-300">Attended</span> on any class above to generate its 30m topic &amp; notes task right here.
+              </div>
+            )}
+          </section>
+        )}
+
       {/* Scheduled Habits (Today) */}
       <section className="space-y-3">
         <div className="flex items-center justify-between">
           <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-            Scheduled Today
+            Daily Habits &amp; Routine
           </h2>
           <button
             type="button"
@@ -1018,10 +1608,10 @@ export const TodayView: React.FC<TodayViewProps> = ({
           </button>
         </div>
 
-        {scheduledTodayHabits.length === 0 ? (
+        {scheduledTodayPersonalHabits.length === 0 ? (
           <div className="bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl p-8 text-center space-y-2">
             <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
-              No repeating habits scheduled for today
+              No personal habits scheduled for today
             </p>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               Add a daily or custom-day habit, or resume a paused habit below.
@@ -1037,7 +1627,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
           </div>
         ) : (
           <div className="bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl divide-y divide-slate-100 dark:divide-slate-800/80 overflow-hidden">
-            {scheduledTodayHabits.map(renderTaskRow)}
+            {scheduledTodayPersonalHabits.map(renderTaskRow)}
           </div>
         )}
       </section>

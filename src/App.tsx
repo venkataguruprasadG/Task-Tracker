@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Bell, X } from 'lucide-react';
 import {
   ActiveTimerState,
+  AttendanceRecord,
+  AttendanceStatus,
   CustomRepeatMode,
   LeetCodeDifficulty,
   LeetCodeProblem,
@@ -10,6 +12,7 @@ import {
   StudySession,
   StudyTask,
   TimerMode,
+  TimetableConfig,
   ViewTab,
 } from './types/study';
 import {
@@ -49,12 +52,27 @@ import { LeetCodeLogModal } from './components/LeetCodeLogModal';
 import { ReminderSettingsModal } from './components/ReminderSettingsModal';
 import { MiniTimerBar } from './components/MiniTimerBar';
 import { TodayView } from './views/TodayView';
+import { TimetableView } from './views/TimetableView';
 import { RevisionsView } from './views/RevisionsView';
 import { AnalyticsView } from './views/AnalyticsView';
 import { HistoryView } from './views/HistoryView';
+import {
+  calculateSubjectAttendance,
+  loadAttendanceRecords,
+  loadTimetableConfig,
+  saveAttendanceRecords,
+  saveTimetableConfig,
+  syncTimetableTasks,
+} from './utils/timetable';
 
 export default function App() {
-  const [tasks, setTasks] = useState<StudyTask[]>(() => loadTasks());
+  const [timetable, setTimetable] = useState<TimetableConfig>(() => loadTimetableConfig());
+  const [attendanceRecords, setAttendanceRecords] = useState<AttendanceRecord[]>(() =>
+    loadAttendanceRecords()
+  );
+  const [tasks, setTasks] = useState<StudyTask[]>(() =>
+    syncTimetableTasks(loadTasks(), loadTimetableConfig(), loadAttendanceRecords(), getDateKey())
+  );
   const [sessions, setSessions] = useState<StudySession[]>(() => loadSessions());
   const [leetcodeProblems, setLeetcodeProblems] = useState<LeetCodeProblem[]>(() =>
     loadLeetCodeProblems()
@@ -151,6 +169,14 @@ export default function App() {
   useEffect(() => {
     saveReminderSettings(reminderSettings);
   }, [reminderSettings]);
+
+  useEffect(() => {
+    saveTimetableConfig(timetable);
+  }, [timetable]);
+
+  useEffect(() => {
+    saveAttendanceRecords(attendanceRecords);
+  }, [attendanceRecords]);
 
   // Keep selectedTaskId valid
   useEffect(() => {
@@ -704,6 +730,24 @@ export default function App() {
             : t
         )
       );
+
+      // Keep Timetable subject color & default target synced when editing a timetable task
+      if (editingTask.source === 'timetable' && editingTask.courseCode) {
+        setTimetable((prev) => ({
+          ...prev,
+          subjects: prev.subjects.map((s) =>
+            s.code === editingTask.courseCode
+              ? {
+                  ...s,
+                  name: data.title,
+                  color: resolvedColor,
+                  defaultTargetMinutes: data.targetMinutes,
+                }
+              : s
+          ),
+        }));
+      }
+
       setEditingTask(null);
     } else {
       const newTask: StudyTask = {
@@ -888,6 +932,143 @@ export default function App() {
     }
   };
 
+  const handleUpdateTimetable = (next: TimetableConfig) => {
+    setTimetable(next);
+    setTasks((prev) => syncTimetableTasks(prev, next, attendanceRecords, getDateKey()));
+  };
+
+  const handleMarkClassAttendance = (
+    dateKey: string,
+    slotId: string,
+    subjectCode: string,
+    status: AttendanceStatus | null
+  ) => {
+    const todayKey = getDateKey();
+    const nowIso = new Date().toISOString();
+
+    const filtered = attendanceRecords.filter(
+      (r) => !(r.date === dateKey && r.slotId === slotId)
+    );
+    const nextRecords: AttendanceRecord[] =
+      status === null
+        ? filtered
+        : [
+            ...filtered,
+            {
+              id: `${dateKey}__${slotId}`,
+              date: dateKey,
+              slotId,
+              subjectCode,
+              status,
+              updatedAt: nowIso,
+            },
+          ];
+
+    setAttendanceRecords(nextRecords);
+    setTasks((prev) => syncTimetableTasks(prev, timetable, nextRecords, todayKey));
+
+    const subject = timetable.subjects.find((s) => s.code === subjectCode);
+    if (!subject) return;
+
+    const stats = calculateSubjectAttendance(subjectCode, nextRecords);
+    if (status === 'attended') {
+      const pctText =
+        stats.percentage !== null ? `${stats.percentage}% (${stats.attended}/${stats.conducted})` : '';
+      const taskNote = subject.autoCreateTasks
+        ? dateKey === todayKey
+          ? `Task ready: Learn today's topic & make notes (${subject.defaultTargetMinutes}m)`
+          : `Added to Due From Previous Days (${subject.defaultTargetMinutes}m)`
+        : 'Attendance updated';
+      showToast(
+        `Attended · ${subject.shortName}${pctText ? ` · ${pctText}` : ''}`,
+        taskNote
+      );
+    } else if (status === 'absent' && !stats.isSafe && stats.percentage !== null) {
+      showToast(
+        `${subject.shortName} attendance ${stats.percentage}%`,
+        `Attend next ${stats.neededFor75} ${stats.neededFor75 === 1 ? 'class' : 'classes'} to reach 75%`
+      );
+    }
+  };
+
+  const handleMarkAllDayAttended = (
+    dateKey: string,
+    slotsToMark: { slotId: string; subjectCode: string }[]
+  ) => {
+    if (slotsToMark.length === 0) return;
+    const todayKey = getDateKey();
+    const nowIso = new Date().toISOString();
+    const targetSlotIds = new Set(slotsToMark.map((s) => s.slotId));
+
+    const kept = attendanceRecords.filter(
+      (r) => !(r.date === dateKey && targetSlotIds.has(r.slotId))
+    );
+    const added: AttendanceRecord[] = slotsToMark.map((s) => ({
+      id: `${dateKey}__${s.slotId}`,
+      date: dateKey,
+      slotId: s.slotId,
+      subjectCode: s.subjectCode,
+      status: 'attended',
+      updatedAt: nowIso,
+    }));
+
+    const nextRecords = [...kept, ...added];
+    setAttendanceRecords(nextRecords);
+    setTasks((prev) => syncTimetableTasks(prev, timetable, nextRecords, todayKey));
+
+    showToast(
+      `Marked ${slotsToMark.length} ${slotsToMark.length === 1 ? 'class' : 'classes'} attended`,
+      dateKey === todayKey
+        ? 'Topic & notes tasks (30m) generated and attendance updated.'
+        : 'Attendance updated and class tasks added to Due From Previous Days.'
+    );
+  };
+
+  const handleAddManualAttendance = (subjectCode: string, status: 'attended' | 'absent') => {
+    const todayKey = getDateKey();
+    const record: AttendanceRecord = {
+      id: generateId(),
+      date: todayKey,
+      slotId: `manual-${generateId()}`,
+      subjectCode,
+      status,
+      updatedAt: new Date().toISOString(),
+    };
+    const nextRecords = [...attendanceRecords, record];
+    setAttendanceRecords(nextRecords);
+    setTasks((prev) => syncTimetableTasks(prev, timetable, nextRecords, todayKey));
+  };
+
+  const handleUndoLastSubjectAttendance = (subjectCode: string) => {
+    const todayKey = getDateKey();
+    let lastIdx = -1;
+    for (let i = attendanceRecords.length - 1; i >= 0; i -= 1) {
+      if (attendanceRecords[i].subjectCode === subjectCode) {
+        lastIdx = i;
+        break;
+      }
+    }
+    if (lastIdx === -1) return;
+    const nextRecords = attendanceRecords.filter((_, idx) => idx !== lastIdx);
+    setAttendanceRecords(nextRecords);
+    setTasks((prev) => syncTimetableTasks(prev, timetable, nextRecords, todayKey));
+  };
+
+  const handleUpdateClassTopic = (taskId: string, dateKey: string, topic: string) => {
+    setTasks((prev) =>
+      prev.map((t) => {
+        if (t.id !== taskId) return t;
+        const nextTopics = { ...(t.classTopics || {}) };
+        if (topic) {
+          nextTopics[dateKey] = topic;
+        } else {
+          delete nextTopics[dateKey];
+        }
+        return { ...t, classTopics: nextTopics };
+      })
+    );
+  };
+
   const handleDeleteTask = (taskId: string) => {
     if (timer?.taskId === taskId) {
       setTimer(null);
@@ -911,7 +1092,7 @@ export default function App() {
 
   const handleExportBackup = () => {
     const payload = JSON.stringify(
-      { version: 3, tasks, sessions, leetcodeProblems },
+      { version: 5, tasks, sessions, leetcodeProblems, timetable, attendanceRecords },
       null,
       2
     );
@@ -928,7 +1109,20 @@ export default function App() {
     try {
       const parsed = JSON.parse(jsonText);
       if (Array.isArray(parsed.tasks) && Array.isArray(parsed.sessions)) {
-        setTasks(parsed.tasks);
+        const importedTimetable: TimetableConfig =
+          parsed.timetable &&
+          Array.isArray(parsed.timetable.subjects) &&
+          Array.isArray(parsed.timetable.slots)
+            ? parsed.timetable
+            : timetable;
+        const importedAttendance: AttendanceRecord[] = Array.isArray(parsed.attendanceRecords)
+          ? parsed.attendanceRecords
+          : attendanceRecords;
+        setTimetable(importedTimetable);
+        setAttendanceRecords(importedAttendance);
+        setTasks(
+          syncTimetableTasks(parsed.tasks, importedTimetable, importedAttendance, getDateKey())
+        );
         setSessions(parsed.sessions);
         if (Array.isArray(parsed.leetcodeProblems)) {
           setLeetcodeProblems(parsed.leetcodeProblems);
@@ -1022,6 +1216,8 @@ export default function App() {
             tasks={tasks}
             sessions={sessions}
             leetcodeProblems={leetcodeProblems}
+            timetable={timetable}
+            attendanceRecords={attendanceRecords}
             selectedTaskId={selectedTaskId}
             selectedForDate={selectedForDate}
             activeRevisionProblem={activeRevisionProblem}
@@ -1040,6 +1236,9 @@ export default function App() {
             onToggleCompleteDate={handleToggleCompleteDate}
             onTogglePauseTask={handleTogglePauseTask}
             onSkipMissedDates={handleSkipMissedDates}
+            onMarkClassAttendance={handleMarkClassAttendance}
+            onMarkAllDayAttended={handleMarkAllDayAttended}
+            onUpdateClassTopic={handleUpdateClassTopic}
             onReviewProblem={handleReviewProblem}
             onOpenNewTask={() => {
               setEditingTask(null);
@@ -1055,8 +1254,19 @@ export default function App() {
               setManualLogForDate(forDate);
               setManualLogOpen(true);
             }}
+            onOpenTimetable={() => setActiveTab('timetable')}
             onEnterMiniMode={handleEnterMiniMode}
             isElectron={isElectron}
+          />
+        )}
+
+        {activeTab === 'timetable' && (
+          <TimetableView
+            timetable={timetable}
+            attendanceRecords={attendanceRecords}
+            onUpdateTimetable={handleUpdateTimetable}
+            onAddManualAttendance={handleAddManualAttendance}
+            onUndoLastAttendance={handleUndoLastSubjectAttendance}
           />
         )}
 

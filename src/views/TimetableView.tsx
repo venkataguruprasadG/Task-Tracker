@@ -1,0 +1,1143 @@
+import React, { useMemo, useState } from 'react';
+import { CalendarDays, Check, Plus, RotateCcw, Trash2, X } from 'lucide-react';
+import {
+  AttendanceRecord,
+  TimetableConfig,
+  TimetableSlot,
+  TimetableSubject,
+} from '../types/study';
+import {
+  calculateOverallAttendance,
+  calculateSubjectAttendance,
+  formatSlotTimeRange,
+  getDefaultTimetableConfig,
+  getSubjectWeekdays,
+  SUBJECT_COLOR_SWATCHES,
+  TIMETABLE_DAYS,
+  TIMETABLE_PERIODS,
+} from '../utils/timetable';
+import { formatMinutesCompact, generateId } from '../utils/storage';
+
+interface TimetableViewProps {
+  timetable: TimetableConfig;
+  attendanceRecords: AttendanceRecord[];
+  onUpdateTimetable: (next: TimetableConfig) => void;
+  onAddManualAttendance: (subjectCode: string, status: 'attended' | 'absent') => void;
+  onUndoLastAttendance: (subjectCode: string) => void;
+}
+
+const WEEKDAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const TARGET_OPTIONS = [15, 20, 30, 45, 60, 90];
+
+// Ordered grid columns including the two fixed breaks
+type GridColumn =
+  | { kind: 'slot'; slot: number; label: string; time: string }
+  | { kind: 'break'; id: string; label: string; time: string };
+
+const GRID_COLUMNS: GridColumn[] = [
+  { kind: 'slot', slot: 2, label: 'Slot 2', time: '8:50–9:40' },
+  { kind: 'slot', slot: 3, label: 'Slot 3', time: '9:40–10:30' },
+  { kind: 'break', id: 'interval', label: 'Break', time: '10:30–10:45' },
+  { kind: 'slot', slot: 4, label: 'Slot 4', time: '10:45–11:35' },
+  { kind: 'slot', slot: 5, label: 'Slot 5', time: '11:35–12:25' },
+  { kind: 'slot', slot: 6, label: 'Slot 6', time: '12:25–1:15' },
+  { kind: 'break', id: 'lunch', label: 'Lunch', time: '1:15–2:05' },
+  { kind: 'slot', slot: 8, label: 'Slot 8', time: '2:05–2:55' },
+  { kind: 'slot', slot: 9, label: 'Slot 9', time: '2:55–3:45' },
+  { kind: 'slot', slot: 10, label: 'Slot 10', time: '3:45–4:35' },
+];
+
+export const TimetableView: React.FC<TimetableViewProps> = ({
+  timetable,
+  attendanceRecords,
+  onUpdateTimetable,
+  onAddManualAttendance,
+  onUndoLastAttendance,
+}) => {
+  const todayWeekday = new Date().getDay(); // 0=Sun..6=Sat
+
+  const [colorPickerSubjectCode, setColorPickerSubjectCode] = useState<string | null>(null);
+  const [confirmReset, setConfirmReset] = useState(false);
+
+  // Slot editor modal state
+  const [slotModalOpen, setSlotModalOpen] = useState(false);
+  const [editingSlotId, setEditingSlotId] = useState<string | null>(null);
+  const [slotDay, setSlotDay] = useState<number>(1);
+  const [slotStart, setSlotStart] = useState<number>(2);
+  const [slotEnd, setSlotEnd] = useState<number>(2);
+  const [slotSubjectCode, setSlotSubjectCode] = useState<string>(
+    timetable.subjects[0]?.code || '26CS632'
+  );
+  const [slotCustomLabel, setSlotCustomLabel] = useState<string>('');
+  const [slotRoom, setSlotRoom] = useState<string>('');
+  const [slotIsLab, setSlotIsLab] = useState<boolean>(false);
+
+  // New subject modal state
+  const [subjectModalOpen, setSubjectModalOpen] = useState(false);
+  const [newSubCode, setNewSubCode] = useState('');
+  const [newSubName, setNewSubName] = useState('');
+  const [newSubShortName, setNewSubShortName] = useState('');
+  const [newSubFaculty, setNewSubFaculty] = useState('');
+  const [newSubColor, setNewSubColor] = useState(SUBJECT_COLOR_SWATCHES[0].hex);
+  const [newSubTarget, setNewSubTarget] = useState(30);
+  const [newSubAuto, setNewSubAuto] = useState(true);
+
+  const subjectByCode = useMemo(() => {
+    const map = new Map<string, TimetableSubject>();
+    for (const s of timetable.subjects) {
+      map.set(s.code, s);
+    }
+    return map;
+  }, [timetable.subjects]);
+
+  const autoEnabledCount = useMemo(
+    () => timetable.subjects.filter((s) => s.autoCreateTasks).length,
+    [timetable.subjects]
+  );
+
+  const overallAttendance = useMemo(
+    () => calculateOverallAttendance(attendanceRecords),
+    [attendanceRecords]
+  );
+
+  const subjectAttendanceMap = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof calculateSubjectAttendance>>();
+    for (const s of timetable.subjects) {
+      map.set(s.code, calculateSubjectAttendance(s.code, attendanceRecords));
+    }
+    return map;
+  }, [timetable.subjects, attendanceRecords]);
+
+  const subjectsBelow75Count = useMemo(() => {
+    let count = 0;
+    for (const s of timetable.subjects) {
+      const stats = subjectAttendanceMap.get(s.code);
+      if (stats && stats.conducted > 0 && !stats.isSafe) count += 1;
+    }
+    return count;
+  }, [timetable.subjects, subjectAttendanceMap]);
+
+  const openNewSlotModal = (dayOfWeek: number = 1, startSlot: number = 2) => {
+    setEditingSlotId(null);
+    setSlotDay(dayOfWeek);
+    setSlotStart(startSlot);
+    setSlotEnd(startSlot);
+    setSlotSubjectCode(timetable.subjects[0]?.code || 'MENTORING');
+    setSlotCustomLabel('');
+    setSlotRoom('');
+    setSlotIsLab(false);
+    setSlotModalOpen(true);
+  };
+
+  const openEditSlotModal = (slot: TimetableSlot) => {
+    setEditingSlotId(slot.id);
+    setSlotDay(slot.dayOfWeek);
+    setSlotStart(slot.startSlot);
+    setSlotEnd(slot.endSlot);
+    setSlotSubjectCode(slot.subjectCode);
+    setSlotCustomLabel(slot.label || '');
+    setSlotRoom(slot.room || '');
+    setSlotIsLab(Boolean(slot.isLab));
+    setSlotModalOpen(true);
+  };
+
+  const handleSaveSlot = (e: React.FormEvent) => {
+    e.preventDefault();
+    const validEnd = Math.max(slotStart, slotEnd);
+    // Keep endSlot within same block (don't span across interval or lunch breaks)
+    const blockEndCap = slotStart <= 3 ? 3 : slotStart <= 6 ? 6 : 10;
+    const clampedEnd = Math.min(validEnd, blockEndCap);
+
+    const updatedSlot: TimetableSlot = {
+      id: editingSlotId || generateId(),
+      dayOfWeek: slotDay,
+      startSlot: slotStart,
+      endSlot: clampedEnd,
+      subjectCode: slotSubjectCode,
+      label: slotSubjectCode === 'MENTORING' ? slotCustomLabel.trim() || 'Mentoring' : undefined,
+      room: slotRoom.trim() || undefined,
+      isLab: slotIsLab,
+    };
+
+    // Remove overlapping slots on same day (other than the one being edited)
+    const filteredSlots = timetable.slots.filter((s) => {
+      if (s.id === editingSlotId) return false;
+      if (s.dayOfWeek !== slotDay) return true;
+      return s.endSlot < slotStart || s.startSlot > clampedEnd;
+    });
+
+    onUpdateTimetable({
+      ...timetable,
+      slots: [...filteredSlots, updatedSlot],
+    });
+    setSlotModalOpen(false);
+  };
+
+  const handleDeleteSlot = () => {
+    if (!editingSlotId) return;
+    onUpdateTimetable({
+      ...timetable,
+      slots: timetable.slots.filter((s) => s.id !== editingSlotId),
+    });
+    setSlotModalOpen(false);
+  };
+
+  const updateSubject = (code: string, patch: Partial<TimetableSubject>) => {
+    onUpdateTimetable({
+      ...timetable,
+      subjects: timetable.subjects.map((s) => (s.code === code ? { ...s, ...patch } : s)),
+    });
+  };
+
+  const handleAddSubject = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanCode = newSubCode.trim().toUpperCase();
+    const cleanName = newSubName.trim();
+    if (!cleanCode || !cleanName) return;
+    if (timetable.subjects.some((s) => s.code.toUpperCase() === cleanCode)) return;
+
+    const added: TimetableSubject = {
+      code: cleanCode,
+      name: cleanName,
+      shortName: newSubShortName.trim() || cleanName.slice(0, 18),
+      faculty: newSubFaculty.trim() || undefined,
+      color: newSubColor,
+      autoCreateTasks: newSubAuto,
+      defaultTargetMinutes: Math.max(5, Number(newSubTarget) || 30),
+    };
+
+    onUpdateTimetable({
+      ...timetable,
+      subjects: [...timetable.subjects, added],
+    });
+
+    setNewSubCode('');
+    setNewSubName('');
+    setNewSubShortName('');
+    setNewSubFaculty('');
+    setNewSubTarget(30);
+    setNewSubAuto(true);
+    setSubjectModalOpen(false);
+  };
+
+  const handleDeleteSubject = (code: string) => {
+    onUpdateTimetable({
+      ...timetable,
+      subjects: timetable.subjects.filter((s) => s.code !== code),
+      slots: timetable.slots.filter((sl) => sl.subjectCode !== code),
+    });
+  };
+
+  // Valid end-slot options within the same continuous block (no crossing breaks)
+  const validEndPeriods = useMemo(() => {
+    const cap = slotStart <= 3 ? 3 : slotStart <= 6 ? 6 : 10;
+    return TIMETABLE_PERIODS.filter((p) => p.slot >= slotStart && p.slot <= cap);
+  }, [slotStart]);
+
+  return (
+    <div className="max-w-5xl mx-auto px-4 sm:px-6 py-8 space-y-8">
+      {/* Header */}
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+        <div>
+          <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
+            Sem II Timetable
+          </h1>
+          <div className="flex items-center gap-2 text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1 flex-wrap">
+            <span>{timetable.semesterLabel}</span>
+            <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+              ·
+            </span>
+            <span>Advisor: {timetable.advisor}</span>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 flex-wrap shrink-0">
+          <button
+            type="button"
+            onClick={() => openNewSlotModal(todayWeekday >= 1 && todayWeekday <= 5 ? todayWeekday : 1, 2)}
+            className="inline-flex items-center gap-1.5 px-3 py-2 bg-white dark:bg-[#141923] hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Add Class Slot</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              const used = new Set(timetable.subjects.map((s) => s.color.toLowerCase()));
+              const nextColor =
+                SUBJECT_COLOR_SWATCHES.find((c) => !used.has(c.hex.toLowerCase()))?.hex ||
+                SUBJECT_COLOR_SWATCHES[0].hex;
+              setNewSubColor(nextColor);
+              setSubjectModalOpen(true);
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-2 bg-teal-700 hover:bg-teal-600 dark:bg-teal-600 dark:hover:bg-teal-500 text-white text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Add Subject</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Live 75% Semester Attendance Overview Strip */}
+      <section className="grid grid-cols-1 sm:grid-cols-3 bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-slate-800">
+        <div className="p-5 space-y-1">
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            Overall Attendance
+          </div>
+          <div
+            className={`text-2xl font-semibold font-mono tabular-nums ${
+              overallAttendance.percentage === null
+                ? 'text-slate-900 dark:text-slate-100'
+                : overallAttendance.isSafe
+                ? 'text-teal-700 dark:text-teal-400'
+                : 'text-amber-700 dark:text-amber-400'
+            }`}
+          >
+            {overallAttendance.percentage !== null ? `${overallAttendance.percentage}%` : '—'}
+          </div>
+          <div className="text-xs text-slate-500 dark:text-slate-400">
+            75% minimum requirement
+          </div>
+        </div>
+
+        <div className="p-5 space-y-1">
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            Classes Attended
+          </div>
+          <div className="text-2xl font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+            {overallAttendance.attended}{' '}
+            <span className="text-sm font-normal text-slate-400 dark:text-slate-500">
+              / {overallAttendance.conducted}
+            </span>
+          </div>
+          <div className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+            {overallAttendance.absent} missed
+            {overallAttendance.cancelled > 0 ? ` · ${overallAttendance.cancelled} cancelled` : ''}
+          </div>
+        </div>
+
+        <div className="p-5 space-y-1">
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            75% Safety Guard
+          </div>
+          <div className="text-2xl font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+            {overallAttendance.conducted === 0
+              ? 'Ready'
+              : subjectsBelow75Count === 0
+              ? 'All Safe'
+              : `${subjectsBelow75Count} Below`}
+          </div>
+          <div className="text-xs text-slate-500 dark:text-slate-400">
+            {overallAttendance.conducted === 0
+              ? 'Mark classes Attended on Today to start tracking'
+              : subjectsBelow75Count === 0
+              ? 'Every recorded subject is at or above 75%'
+              : `${subjectsBelow75Count} ${subjectsBelow75Count === 1 ? 'subject needs' : 'subjects need'} catch-up classes`}
+          </div>
+        </div>
+      </section>
+
+      {/* Weekly Timetable Grid */}
+      <section className="space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <CalendarDays className="w-4 h-4 text-teal-600 dark:text-teal-400 shrink-0" />
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              Weekly Class Schedule
+            </h2>
+          </div>
+          <span className="text-xs text-slate-500 dark:text-slate-400">
+            Click any class cell to edit, or an empty slot to add a class
+          </span>
+        </div>
+
+        <div className="bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse min-w-[880px] text-left">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-[#0D1117]/70">
+                  <th className="py-3 px-3.5 text-xs font-semibold text-slate-600 dark:text-slate-300 w-28">
+                    Day
+                  </th>
+                  {GRID_COLUMNS.map((col) =>
+                    col.kind === 'break' ? (
+                      <th
+                        key={col.id}
+                        className="py-3 px-1.5 text-center text-[10px] font-medium text-slate-400 dark:text-slate-500 w-10 border-x border-slate-100 dark:border-slate-800/80"
+                      >
+                        <div>{col.label}</div>
+                      </th>
+                    ) : (
+                      <th
+                        key={col.slot}
+                        className="py-2.5 px-2 text-center border-r border-slate-100 dark:border-slate-800/80 last:border-r-0"
+                      >
+                        <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                          {col.label}
+                        </div>
+                        <div className="text-[10px] font-mono tabular-nums text-slate-400 dark:text-slate-500 mt-0.5 whitespace-nowrap">
+                          {col.time}
+                        </div>
+                      </th>
+                    )
+                  )}
+                </tr>
+              </thead>
+
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                {TIMETABLE_DAYS.map((day) => {
+                  const isToday = day.dayOfWeek === todayWeekday;
+                  const daySlots = timetable.slots.filter((s) => s.dayOfWeek === day.dayOfWeek);
+
+                  // Build cells while skipping slots covered by a previous colSpan
+                  const cells: React.ReactNode[] = [];
+                  let skipUntilSlot = -1;
+
+                  for (const col of GRID_COLUMNS) {
+                    if (col.kind === 'break') {
+                      cells.push(
+                        <td
+                          key={`${day.dayOfWeek}-${col.id}`}
+                          className="bg-slate-50/70 dark:bg-[#0D1117]/50 border-x border-slate-100 dark:border-slate-800/80 text-center align-middle"
+                        >
+                          <span className="text-[10px] text-slate-300 dark:text-slate-700 select-none">
+                            ·
+                          </span>
+                        </td>
+                      );
+                      continue;
+                    }
+
+                    if (col.slot <= skipUntilSlot) {
+                      continue;
+                    }
+
+                    const matched = daySlots.find((s) => s.startSlot === col.slot);
+                    if (matched) {
+                      const span = Math.max(1, matched.endSlot - matched.startSlot + 1);
+                      skipUntilSlot = matched.endSlot;
+                      const subj = subjectByCode.get(matched.subjectCode);
+                      const cellColor = subj?.color || '#64748B';
+
+                      cells.push(
+                        <td
+                          key={matched.id}
+                          colSpan={span}
+                          className="p-1.5 align-top border-r border-slate-100 dark:border-slate-800/80 last:border-r-0"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => openEditSlotModal(matched)}
+                            className="w-full h-full min-h-[70px] rounded-xl p-2.5 text-left transition-opacity hover:opacity-90 cursor-pointer flex flex-col justify-between gap-1"
+                            style={{
+                              backgroundColor: `${cellColor}14`,
+                              border: `1px solid ${cellColor}42`,
+                            }}
+                            title={`Edit ${subj?.name || matched.label || matched.subjectCode} (${formatSlotTimeRange(
+                              matched.startSlot,
+                              matched.endSlot
+                            )})`}
+                          >
+                            <div className="space-y-0.5">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span
+                                  className="w-2 h-2 rounded-full shrink-0"
+                                  style={{ backgroundColor: cellColor }}
+                                />
+                                <span
+                                  className="text-[11px] font-mono tabular-nums font-semibold truncate"
+                                  style={{ color: cellColor }}
+                                >
+                                  {matched.subjectCode === 'MENTORING'
+                                    ? 'Mentoring'
+                                    : matched.subjectCode}
+                                </span>
+                                {matched.isLab && (
+                                  <span className="text-[10px] font-medium text-slate-600 dark:text-slate-300 shrink-0">
+                                    · Lab
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-xs font-medium text-slate-900 dark:text-slate-100 leading-snug line-clamp-2">
+                                {subj?.shortName || matched.label || matched.subjectCode}
+                              </div>
+                            </div>
+
+                            {matched.room && (
+                              <div className="text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400 truncate">
+                                {matched.room}
+                              </div>
+                            )}
+                          </button>
+                        </td>
+                      );
+                    } else {
+                      cells.push(
+                        <td
+                          key={`${day.dayOfWeek}-empty-${col.slot}`}
+                          className="p-1.5 align-middle border-r border-slate-100 dark:border-slate-800/80 last:border-r-0"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => openNewSlotModal(day.dayOfWeek, col.slot)}
+                            className="w-full min-h-[70px] rounded-xl border border-transparent hover:border-dashed hover:border-slate-300 dark:hover:border-slate-700 hover:bg-slate-50/70 dark:hover:bg-slate-800/30 transition-colors cursor-pointer flex items-center justify-center group"
+                            aria-label={`Add class on ${day.name} Slot ${col.slot}`}
+                            title={`Add class on ${day.name} (${col.time})`}
+                          >
+                            <Plus className="w-3.5 h-3.5 text-slate-300 dark:text-slate-700 opacity-0 group-hover:opacity-100 transition-opacity" />
+                          </button>
+                        </td>
+                      );
+                    }
+                  }
+
+                  return (
+                    <tr
+                      key={day.dayOfWeek}
+                      className={
+                        isToday ? 'bg-teal-50/35 dark:bg-teal-950/15' : undefined
+                      }
+                    >
+                      <td className="py-3 px-3.5 align-middle border-r border-slate-100 dark:border-slate-800/80">
+                        <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                          {day.name}
+                        </div>
+                        {isToday && (
+                          <div className="text-[11px] font-medium text-teal-700 dark:text-teal-400 mt-0.5">
+                            Today
+                          </div>
+                        )}
+                      </td>
+                      {cells}
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      {/* Subjects, Unique Colors & Auto-Task Sync Settings */}
+      <section className="space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              Subjects, Attendance &amp; Auto-Tasks
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              {autoEnabledCount} of {timetable.subjects.length} subjects generate a 30m &ldquo;Learn
+              today&apos;s topic &amp; make notes&rdquo; task immediately when marked Attended.
+            </p>
+          </div>
+
+          <div className="shrink-0">
+            {confirmReset ? (
+              <div className="inline-flex items-center gap-1.5 text-xs">
+                <span className="text-slate-500 dark:text-slate-400">Restore original Sem II?</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onUpdateTimetable(getDefaultTimetableConfig());
+                    setConfirmReset(false);
+                  }}
+                  className="px-2.5 py-1 bg-rose-600 hover:bg-rose-500 text-white rounded-md font-medium cursor-pointer"
+                >
+                  Restore
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmReset(false)}
+                  className="px-2 py-1 text-slate-500 hover:text-slate-800 dark:text-slate-400 cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmReset(true)}
+                className="inline-flex items-center gap-1 text-xs text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Reset default timetable</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl divide-y divide-slate-100 dark:divide-slate-800/80 overflow-hidden">
+          {timetable.subjects.map((subj) => {
+            const weekdays = getSubjectWeekdays(subj.code, timetable.slots);
+            const weekdayText =
+              weekdays.length > 0
+                ? weekdays.map((d) => WEEKDAY_SHORT[d]).join(', ')
+                : 'No slots assigned';
+            const isPickingColor = colorPickerSubjectCode === subj.code;
+            const stats = subjectAttendanceMap.get(subj.code);
+            const pctValue = stats?.percentage ?? 0;
+
+            return (
+              <div key={subj.code} className="px-5 py-4 space-y-3">
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                  <div className="flex items-start gap-3.5 min-w-0 flex-1">
+                    {/* Clickable Subject Color Dot */}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setColorPickerSubjectCode(isPickingColor ? null : subj.code)
+                      }
+                      className="mt-1 w-5 h-5 rounded-full shrink-0 ring-2 ring-offset-2 ring-slate-200 dark:ring-slate-700 dark:ring-offset-[#141923] hover:scale-105 transition-transform cursor-pointer"
+                      style={{ backgroundColor: subj.color }}
+                      title={`Change color for ${subj.name}`}
+                      aria-label={`Change color for ${subj.name}`}
+                    />
+
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-xs font-mono tabular-nums font-semibold text-slate-500 dark:text-slate-400">
+                            {subj.code}
+                          </span>
+                          <span className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                            {subj.name}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 flex-wrap mt-0.5">
+                          <span className="font-medium text-slate-700 dark:text-slate-300">
+                            {weekdayText}
+                          </span>
+                          {subj.faculty && (
+                            <>
+                              <span
+                                aria-hidden="true"
+                                className="text-slate-300 dark:text-slate-600"
+                              >
+                                ·
+                              </span>
+                              <span>{subj.faculty}</span>
+                            </>
+                          )}
+                          {subj.labAssist && (
+                            <>
+                              <span
+                                aria-hidden="true"
+                                className="text-slate-300 dark:text-slate-600"
+                              >
+                                ·
+                              </span>
+                              <span>Lab: {subj.labAssist}</span>
+                            </>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Live Subject Attendance Bar & 75% Guard */}
+                      {stats && (
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 pt-0.5">
+                          {stats.conducted > 0 && stats.percentage !== null ? (
+                            <>
+                              <div className="w-24 h-1.5 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden shrink-0">
+                                <div
+                                  className={`h-full rounded-full transition-all duration-300 ${
+                                    stats.isSafe
+                                      ? 'bg-teal-600 dark:bg-teal-400'
+                                      : 'bg-amber-500 dark:bg-amber-400'
+                                  }`}
+                                  style={{ width: `${Math.min(100, pctValue)}%` }}
+                                />
+                              </div>
+                              <span
+                                className={`text-xs font-mono tabular-nums font-semibold ${
+                                  stats.isSafe
+                                    ? 'text-teal-700 dark:text-teal-400'
+                                    : 'text-amber-700 dark:text-amber-400'
+                                }`}
+                              >
+                                {stats.percentage}% ({stats.attended}/{stats.conducted})
+                              </span>
+                              <span className="text-xs text-slate-500 dark:text-slate-400">
+                                {stats.isSafe
+                                  ? stats.safeToMiss > 0
+                                    ? `Safe to miss ${stats.safeToMiss} ${stats.safeToMiss === 1 ? 'class' : 'classes'}`
+                                    : 'Right on 75% safe threshold'
+                                  : `Attend next ${stats.neededFor75} ${stats.neededFor75 === 1 ? 'class' : 'classes'} for 75%`}
+                              </span>
+                            </>
+                          ) : (
+                            <span className="text-xs text-slate-400 dark:text-slate-500">
+                              No attendance logged yet
+                            </span>
+                          )}
+
+                          <div className="inline-flex items-center gap-1 text-[11px]">
+                            <button
+                              type="button"
+                              onClick={() => onAddManualAttendance(subj.code, 'attended')}
+                              className="px-2 py-0.5 rounded bg-slate-100 hover:bg-teal-50 dark:bg-slate-800 dark:hover:bg-teal-500/15 text-slate-600 hover:text-teal-800 dark:text-slate-300 dark:hover:text-teal-300 font-medium transition-colors cursor-pointer whitespace-nowrap"
+                              title="Log an extra attended class for today"
+                            >
+                              + Present
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onAddManualAttendance(subj.code, 'absent')}
+                              className="px-2 py-0.5 rounded bg-slate-100 hover:bg-amber-50 dark:bg-slate-800 dark:hover:bg-amber-500/15 text-slate-600 hover:text-amber-800 dark:text-slate-300 dark:hover:text-amber-300 font-medium transition-colors cursor-pointer whitespace-nowrap"
+                              title="Log a missed class"
+                            >
+                              + Missed
+                            </button>
+                            {stats.conducted > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => onUndoLastAttendance(subj.code)}
+                                className="px-1.5 py-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 transition-colors cursor-pointer"
+                                title="Undo last attendance entry for this subject"
+                              >
+                                Undo
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Controls: Review Target, Auto-Task Switch, Delete */}
+                  <div className="flex items-center gap-2.5 pl-8 md:pl-0 flex-wrap shrink-0">
+                    <label className="inline-flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+                      <span>Target</span>
+                      <select
+                        aria-label={`Daily review target for ${subj.name}`}
+                        value={subj.defaultTargetMinutes}
+                        onChange={(e) =>
+                          updateSubject(subj.code, {
+                            defaultTargetMinutes: Number(e.target.value),
+                          })
+                        }
+                        className="bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-1 text-xs font-mono tabular-nums text-slate-800 dark:text-slate-200 focus:outline-none cursor-pointer"
+                      >
+                        {TARGET_OPTIONS.map((m) => (
+                          <option key={m} value={m}>
+                            {formatMinutesCompact(m)}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateSubject(subj.code, { autoCreateTasks: !subj.autoCreateTasks })
+                      }
+                      aria-pressed={subj.autoCreateTasks}
+                      className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
+                        subj.autoCreateTasks
+                          ? 'bg-teal-50 dark:bg-teal-500/15 border-teal-200 dark:border-teal-500/35 text-teal-800 dark:text-teal-300'
+                          : 'bg-slate-50 dark:bg-[#0D1117] border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      {subj.autoCreateTasks ? 'Auto-Task: On' : 'Auto-Task: Off'}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteSubject(subj.code)}
+                      className="p-1.5 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+                      title={`Remove ${subj.name}`}
+                      aria-label={`Remove ${subj.name}`}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Inline Subject Color Picker */}
+                {isPickingColor && (
+                  <div className="pl-8 pt-2 flex items-center gap-2 flex-wrap">
+                    <span className="text-xs text-slate-500 dark:text-slate-400 mr-1">
+                      Subject color:
+                    </span>
+                    {SUBJECT_COLOR_SWATCHES.map((sw) => {
+                      const active = subj.color.toLowerCase() === sw.hex.toLowerCase();
+                      return (
+                        <button
+                          key={sw.hex}
+                          type="button"
+                          onClick={() => {
+                            updateSubject(subj.code, { color: sw.hex });
+                            setColorPickerSubjectCode(null);
+                          }}
+                          style={{ backgroundColor: sw.hex }}
+                          title={sw.name}
+                          aria-label={`Set ${subj.name} color to ${sw.name}`}
+                          className={`w-6 h-6 rounded-full flex items-center justify-center transition-transform cursor-pointer ${
+                            active
+                              ? 'ring-2 ring-offset-2 ring-slate-900 dark:ring-white dark:ring-offset-[#141923] scale-105'
+                              : 'hover:scale-105'
+                          }`}
+                        >
+                          {active && <Check className="w-3 h-3 text-white stroke-[2.75]" />}
+                        </button>
+                      );
+                    })}
+
+                    <label
+                      title="Pick custom color"
+                      className="w-6 h-6 rounded-full border border-dashed border-slate-300 dark:border-slate-600 flex items-center justify-center text-[10px] font-mono text-slate-500 dark:text-slate-400 cursor-pointer relative overflow-hidden"
+                    >
+                      <span>+</span>
+                      <input
+                        type="color"
+                        value={subj.color}
+                        onChange={(e) => updateSubject(subj.code, { color: e.target.value })}
+                        className="absolute inset-0 opacity-0 cursor-pointer"
+                        aria-label={`Custom color for ${subj.name}`}
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Add / Edit Timetable Slot Modal */}
+      {slotModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/45 dark:bg-black/70 backdrop-blur-[2px]"
+          onClick={() => setSlotModalOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl shadow-xl overflow-hidden"
+          >
+            <div className="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                {editingSlotId ? 'Edit Class Slot' : 'Add Class Slot'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setSlotModalOpen(false)}
+                className="p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 rounded-lg cursor-pointer"
+                aria-label="Close slot modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveSlot} className="p-6 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="space-y-1">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Day
+                  </label>
+                  <select
+                    value={slotDay}
+                    onChange={(e) => setSlotDay(Number(e.target.value))}
+                    className="w-full bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-2 text-xs text-slate-900 dark:text-slate-100 focus:outline-none"
+                  >
+                    {TIMETABLE_DAYS.map((d) => (
+                      <option key={d.dayOfWeek} value={d.dayOfWeek}>
+                        {d.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Start Slot
+                  </label>
+                  <select
+                    value={slotStart}
+                    onChange={(e) => {
+                      const nextStart = Number(e.target.value);
+                      setSlotStart(nextStart);
+                      const cap = nextStart <= 3 ? 3 : nextStart <= 6 ? 6 : 10;
+                      if (slotEnd < nextStart || slotEnd > cap) {
+                        setSlotEnd(nextStart);
+                      }
+                    }}
+                    className="w-full bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-2 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:outline-none"
+                  >
+                    {TIMETABLE_PERIODS.map((p) => (
+                      <option key={p.slot} value={p.slot}>
+                        {p.label} ({p.start})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    End Slot
+                  </label>
+                  <select
+                    value={slotEnd}
+                    onChange={(e) => setSlotEnd(Number(e.target.value))}
+                    className="w-full bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-2 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:outline-none"
+                  >
+                    {validEndPeriods.map((p) => (
+                      <option key={p.slot} value={p.slot}>
+                        {p.label} ({p.end})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Subject
+                </label>
+                <select
+                  value={slotSubjectCode}
+                  onChange={(e) => setSlotSubjectCode(e.target.value)}
+                  className="w-full bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-900 dark:text-slate-100 focus:outline-none"
+                >
+                  {timetable.subjects.map((s) => (
+                    <option key={s.code} value={s.code}>
+                      {s.code} — {s.name}
+                    </option>
+                  ))}
+                  <option value="MENTORING">Mentoring / Advising</option>
+                </select>
+              </div>
+
+              {slotSubjectCode === 'MENTORING' && (
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Session Label
+                  </label>
+                  <input
+                    type="text"
+                    value={slotCustomLabel}
+                    onChange={(e) => setSlotCustomLabel(e.target.value)}
+                    placeholder="e.g. Mentoring"
+                    className="w-full bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-900 dark:text-slate-100 focus:outline-none"
+                  />
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+                <div className="space-y-1">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Room / Venue
+                  </label>
+                  <input
+                    type="text"
+                    value={slotRoom}
+                    onChange={(e) => setSlotRoom(e.target.value)}
+                    placeholder="e.g. ABIII - A103"
+                    className="w-full bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-900 dark:text-slate-100 focus:outline-none"
+                  />
+                </div>
+
+                <label className="flex items-center gap-2.5 pt-4 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={slotIsLab}
+                    onChange={(e) => setSlotIsLab(e.target.checked)}
+                    className="rounded border-slate-300 dark:border-slate-600 accent-teal-600"
+                  />
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Component Lab Session
+                  </span>
+                </label>
+              </div>
+
+              <div className="pt-2 flex items-center justify-between gap-2">
+                {editingSlotId ? (
+                  <button
+                    type="button"
+                    onClick={handleDeleteSlot}
+                    className="inline-flex items-center gap-1 px-3 py-2 text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 rounded-lg cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Remove Slot</span>
+                  </button>
+                ) : (
+                  <div />
+                )}
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSlotModalOpen(false)}
+                    className="px-3.5 py-2 text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="px-4 py-2 bg-teal-700 hover:bg-teal-600 text-white text-xs font-medium rounded-lg cursor-pointer"
+                  >
+                    Save Slot
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Add Subject Modal */}
+      {subjectModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/45 dark:bg-black/70 backdrop-blur-[2px]"
+          onClick={() => setSubjectModalOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl shadow-xl overflow-hidden"
+          >
+            <div className="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                Add Semester Subject
+              </h3>
+              <button
+                type="button"
+                onClick={() => setSubjectModalOpen(false)}
+                className="p-1.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 rounded-lg cursor-pointer"
+                aria-label="Close subject modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleAddSubject} className="p-6 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="space-y-1">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Course Code
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={newSubCode}
+                    onChange={(e) => setNewSubCode(e.target.value)}
+                    placeholder="26CS740"
+                    className="w-full bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-2 text-sm font-mono uppercase text-slate-900 dark:text-slate-100 focus:outline-none"
+                  />
+                </div>
+                <div className="sm:col-span-2 space-y-1">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Subject Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={newSubName}
+                    onChange={(e) => setNewSubName(e.target.value)}
+                    placeholder="e.g. Cloud Computing"
+                    className="w-full bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-900 dark:text-slate-100 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Short Grid Label
+                  </label>
+                  <input
+                    type="text"
+                    value={newSubShortName}
+                    onChange={(e) => setNewSubShortName(e.target.value)}
+                    placeholder="e.g. Cloud Comp"
+                    className="w-full bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-900 dark:text-slate-100 focus:outline-none"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Faculty (optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={newSubFaculty}
+                    onChange={(e) => setNewSubFaculty(e.target.value)}
+                    placeholder="Dr. ..."
+                    className="w-full bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-900 dark:text-slate-100 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <span className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Unique Subject Color
+                </span>
+                <div className="flex items-center gap-2 flex-wrap">
+                  {SUBJECT_COLOR_SWATCHES.map((sw) => {
+                    const active = newSubColor.toLowerCase() === sw.hex.toLowerCase();
+                    return (
+                      <button
+                        key={sw.hex}
+                        type="button"
+                        onClick={() => setNewSubColor(sw.hex)}
+                        style={{ backgroundColor: sw.hex }}
+                        className={`w-6 h-6 rounded-full flex items-center justify-center cursor-pointer ${
+                          active
+                            ? 'ring-2 ring-offset-2 ring-slate-900 dark:ring-white dark:ring-offset-[#141923]'
+                            : ''
+                        }`}
+                        title={sw.name}
+                      >
+                        {active && <Check className="w-3 h-3 text-white stroke-[2.75]" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-4 pt-1">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={newSubAuto}
+                    onChange={(e) => setNewSubAuto(e.target.checked)}
+                    className="rounded border-slate-300 accent-teal-600"
+                  />
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Auto-create daily review tasks
+                  </span>
+                </label>
+
+                <select
+                  value={newSubTarget}
+                  onChange={(e) => setNewSubTarget(Number(e.target.value))}
+                  className="bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100"
+                >
+                  {TARGET_OPTIONS.map((m) => (
+                    <option key={m} value={m}>
+                      {formatMinutesCompact(m)}/day
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="pt-2 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSubjectModalOpen(false)}
+                  className="px-3.5 py-2 text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-2 bg-teal-700 hover:bg-teal-600 text-white text-xs font-medium rounded-lg cursor-pointer"
+                >
+                  Add Subject
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

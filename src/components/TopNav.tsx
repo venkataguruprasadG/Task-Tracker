@@ -30,6 +30,7 @@ export const TopNav: React.FC<TopNavProps> = ({
 }) => {
   const navItems: { id: ViewTab; label: string; count?: number }[] = [
     { id: 'today', label: 'Today' },
+    { id: 'timetable', label: 'Timetable' },
     {
       id: 'revisions',
       label: 'Revisions',

@@ -24,10 +24,12 @@ export const HABIT_COLOR_PALETTE: { name: string; hex: string }[] = [
   { name: 'Amber', hex: '#D97706' },
   { name: 'Rose', hex: '#E11D48' },
   { name: 'Emerald', hex: '#059669' },
+  { name: 'Green', hex: '#16A34A' },
   { name: 'Orange', hex: '#EA580C' },
   { name: 'Cyan', hex: '#0891B2' },
   { name: 'Indigo', hex: '#4F46E5' },
   { name: 'Pink', hex: '#DB2777' },
+  { name: 'Gold', hex: '#CA8A04' },
 ];
 
 export function isRecurringTask(task: Pick<StudyTask, 'repeat'>): boolean {
@@ -209,6 +211,11 @@ export function isTaskScheduledOnDate(
   if (!options?.ignorePaused && task.paused) return false;
   if (task.repeat === 'once') return true;
 
+  // Timetable class-topic tasks are generated strictly for dates the user marked Attended
+  if (task.source === 'timetable') {
+    return Array.isArray(task.scheduledDates) && task.scheduledDates.includes(dateKey);
+  }
+
   const startKey = task.startDate || task.createdAt.slice(0, 10) || dateKey;
   if (dateKey < startKey) return false;
 
@@ -268,11 +275,19 @@ export function getMissedDatesForTask(
     return [];
   }
 
+  const completedSet = new Set(task.completedDates || []);
+  const skippedSet = new Set(task.skippedDates || []);
+
+  // For timetable tasks, carry over every attended class date (< today) not yet completed or skipped
+  if (task.source === 'timetable') {
+    return (task.scheduledDates || [])
+      .filter((d) => d < todayKey && !completedSet.has(d) && !skippedSet.has(d))
+      .sort((a, b) => b.localeCompare(a));
+  }
+
   const startKey = task.startDate || task.createdAt.slice(0, 10) || todayKey;
   if (startKey >= todayKey) return [];
 
-  const completedSet = new Set(task.completedDates || []);
-  const skippedSet = new Set(task.skippedDates || []);
   const missed: string[] = [];
 
   for (let offset = 1; offset <= maxLookbackDays; offset += 1) {
@@ -593,6 +608,11 @@ function normalizeTask(raw: Partial<StudyTask>, fallbackColorIndex: number = 0):
     skippedDates: Array.isArray(raw.skippedDates) ? raw.skippedDates : [],
     createdAt: created,
     archived: raw.archived,
+    source: raw.source === 'timetable' ? 'timetable' : 'manual',
+    courseCode: typeof raw.courseCode === 'string' ? raw.courseCode : undefined,
+    classTopics:
+      raw.classTopics && typeof raw.classTopics === 'object' ? raw.classTopics : undefined,
+    scheduledDates: Array.isArray(raw.scheduledDates) ? raw.scheduledDates : undefined,
   };
 }
 

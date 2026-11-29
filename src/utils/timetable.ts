@@ -1,0 +1,621 @@
+import {
+  AttendanceRecord,
+  StudyTask,
+  TimetableConfig,
+  TimetableSlot,
+  TimetableSubject,
+} from '../types/study';
+import { getDateKey } from './storage';
+
+const TIMETABLE_KEY = 'daily_study_timetable_v1';
+const ATTENDANCE_KEY = 'daily_study_attendance_v1';
+
+export interface TimetablePeriodDef {
+  slot: number;
+  label: string;
+  start: string;
+  end: string;
+}
+
+export const TIMETABLE_PERIODS: TimetablePeriodDef[] = [
+  { slot: 2, label: 'Slot 2', start: '8:50', end: '9:40' },
+  { slot: 3, label: 'Slot 3', start: '9:40', end: '10:30' },
+  { slot: 4, label: 'Slot 4', start: '10:45', end: '11:35' },
+  { slot: 5, label: 'Slot 5', start: '11:35', end: '12:25' },
+  { slot: 6, label: 'Slot 6', start: '12:25', end: '1:15' },
+  { slot: 8, label: 'Slot 8', start: '2:05', end: '2:55' },
+  { slot: 9, label: 'Slot 9', start: '2:55', end: '3:45' },
+  { slot: 10, label: 'Slot 10', start: '3:45', end: '4:35' },
+];
+
+export const TIMETABLE_DAYS: { dayOfWeek: number; name: string; short: string }[] = [
+  { dayOfWeek: 1, name: 'Monday', short: 'Mon' },
+  { dayOfWeek: 2, name: 'Tuesday', short: 'Tue' },
+  { dayOfWeek: 3, name: 'Wednesday', short: 'Wed' },
+  { dayOfWeek: 4, name: 'Thursday', short: 'Thu' },
+  { dayOfWeek: 5, name: 'Friday', short: 'Fri' },
+];
+
+export const SUBJECT_COLOR_SWATCHES: { name: string; hex: string }[] = [
+  { name: 'Orange', hex: '#EA580C' },
+  { name: 'Cyan', hex: '#0891B2' },
+  { name: 'Magenta', hex: '#DB2777' },
+  { name: 'Green', hex: '#16A34A' },
+  { name: 'Indigo', hex: '#4F46E5' },
+  { name: 'Gold', hex: '#CA8A04' },
+  { name: 'Rose', hex: '#E11D48' },
+  { name: 'Teal', hex: '#0F766E' },
+  { name: 'Blue', hex: '#2563EB' },
+  { name: 'Violet', hex: '#7C3AED' },
+  { name: 'Emerald', hex: '#059669' },
+  { name: 'Slate', hex: '#64748B' },
+];
+
+export function getTimetableTaskId(courseCode: string): string {
+  const slug = courseCode.toLowerCase().replace(/[^a-z0-9]/g, '');
+  return `timetable-task-${slug}`;
+}
+
+export function getDefaultTimetableConfig(): TimetableConfig {
+  const subjects: TimetableSubject[] = [
+    {
+      code: '26CS632',
+      name: 'Distributed Systems',
+      shortName: 'Distributed Sys',
+      faculty: 'Dr. Thangavelu S.',
+      labAssist: 'Dr. M Prathilothamai',
+      color: '#EA580C',
+      autoCreateTasks: true,
+      defaultTargetMinutes: 30,
+    },
+    {
+      code: '26CS636',
+      name: 'Modern Database Management Systems',
+      shortName: 'Modern DBMS',
+      faculty: 'Dr. Suchithra M.',
+      labAssist: 'Dr. P Malathi',
+      color: '#0891B2',
+      autoCreateTasks: true,
+      defaultTargetMinutes: 30,
+    },
+    {
+      code: '26CS631',
+      name: 'Software Engineering with Agile and DevOps',
+      shortName: 'SE Agile & DevOps',
+      faculty: 'Dr. Senthilkumar T. / Prof. Srinivasan Desikan',
+      color: '#DB2777',
+      autoCreateTasks: true,
+      defaultTargetMinutes: 30,
+    },
+    {
+      code: '26CS738',
+      name: 'Deep Learning',
+      shortName: 'Deep Learning',
+      faculty: 'Dr. Anbazhagan M',
+      labAssist: 'Dr. Raghesh Krishnan K',
+      color: '#16A34A',
+      autoCreateTasks: true,
+      defaultTargetMinutes: 30,
+    },
+    {
+      code: '26CS739',
+      name: 'Internet of Things',
+      shortName: 'Internet of Things',
+      faculty: 'Mr. Sumesh A.K.',
+      labAssist: 'Dr. R Gowtham',
+      color: '#4F46E5',
+      autoCreateTasks: true,
+      defaultTargetMinutes: 30,
+    },
+    {
+      code: '26CDS611',
+      name: 'Career Development Skills II (CIR)',
+      shortName: 'CIR Skills II',
+      faculty: 'CIR',
+      color: '#CA8A04',
+      autoCreateTasks: true,
+      defaultTargetMinutes: 30,
+    },
+    {
+      code: '26CUL500',
+      name: 'Integrated Amrita Meditation Technique',
+      shortName: 'IAM Technique',
+      faculty: 'Dr. J. Govindarajan',
+      color: '#64748B',
+      autoCreateTasks: false,
+      defaultTargetMinutes: 20,
+    },
+  ];
+
+  const slots: TimetableSlot[] = [
+    // Monday (1)
+    {
+      id: 'mon-s3-26cs632',
+      dayOfWeek: 1,
+      startSlot: 3,
+      endSlot: 3,
+      subjectCode: '26CS632',
+      room: 'ABIII - A103',
+    },
+    {
+      id: 'mon-s4-5-26cs738-lab',
+      dayOfWeek: 1,
+      startSlot: 4,
+      endSlot: 5,
+      subjectCode: '26CS738',
+      room: 'ABIII - A103',
+      isLab: true,
+    },
+    {
+      id: 'mon-s6-26cs636',
+      dayOfWeek: 1,
+      startSlot: 6,
+      endSlot: 6,
+      subjectCode: '26CS636',
+      room: 'ABIII - A103',
+    },
+    {
+      id: 'mon-s8-26cs738',
+      dayOfWeek: 1,
+      startSlot: 8,
+      endSlot: 8,
+      subjectCode: '26CS738',
+      room: 'ABIII - A102',
+    },
+
+    // Tuesday (2)
+    {
+      id: 'tue-s2-3-26cs632-lab',
+      dayOfWeek: 2,
+      startSlot: 2,
+      endSlot: 3,
+      subjectCode: '26CS632',
+      room: 'ABIII - C402',
+      isLab: true,
+    },
+    {
+      id: 'tue-s4-26cs631',
+      dayOfWeek: 2,
+      startSlot: 4,
+      endSlot: 4,
+      subjectCode: '26CS631',
+      room: 'ABIII - C103',
+    },
+    {
+      id: 'tue-s5-26cs739',
+      dayOfWeek: 2,
+      startSlot: 5,
+      endSlot: 5,
+      subjectCode: '26CS739',
+      room: 'ABIII - C103',
+    },
+    {
+      id: 'tue-s9-10-26cul500',
+      dayOfWeek: 2,
+      startSlot: 9,
+      endSlot: 10,
+      subjectCode: '26CUL500',
+      room: 'AB - 1',
+    },
+
+    // Wednesday (3)
+    {
+      id: 'wed-s2-26cs631',
+      dayOfWeek: 3,
+      startSlot: 2,
+      endSlot: 2,
+      subjectCode: '26CS631',
+      room: 'ABII - A203',
+    },
+    {
+      id: 'wed-s3-26cs632',
+      dayOfWeek: 3,
+      startSlot: 3,
+      endSlot: 3,
+      subjectCode: '26CS632',
+      room: 'ABIII - A203',
+    },
+    {
+      id: 'wed-s4-6-26cds611',
+      dayOfWeek: 3,
+      startSlot: 4,
+      endSlot: 6,
+      subjectCode: '26CDS611',
+      room: 'A203',
+    },
+    {
+      id: 'wed-s8-9-26cs739',
+      dayOfWeek: 3,
+      startSlot: 8,
+      endSlot: 9,
+      subjectCode: '26CS739',
+      room: 'ABIII - A205',
+      isLab: true,
+    },
+
+    // Thursday (4)
+    {
+      id: 'thu-s2-26cs632',
+      dayOfWeek: 4,
+      startSlot: 2,
+      endSlot: 2,
+      subjectCode: '26CS632',
+      room: 'ABIII - A203',
+    },
+    {
+      id: 'thu-s3-26cs636',
+      dayOfWeek: 4,
+      startSlot: 3,
+      endSlot: 3,
+      subjectCode: '26CS636',
+      room: 'ABIII - A203',
+    },
+    {
+      id: 'thu-s4-5-26cs631-lab',
+      dayOfWeek: 4,
+      startSlot: 4,
+      endSlot: 5,
+      subjectCode: '26CS631',
+      room: 'ABIII - A203',
+      isLab: true,
+    },
+    {
+      id: 'thu-s8-9-26cs636-lab',
+      dayOfWeek: 4,
+      startSlot: 8,
+      endSlot: 9,
+      subjectCode: '26CS636',
+      room: 'ABIII - A203',
+      isLab: true,
+    },
+    {
+      id: 'thu-s10-mentoring',
+      dayOfWeek: 4,
+      startSlot: 10,
+      endSlot: 10,
+      subjectCode: 'MENTORING',
+      label: 'Mentoring',
+      room: 'Dr. Raghesh Krishnan K',
+    },
+
+    // Friday (5)
+    {
+      id: 'fri-s2-26cs738',
+      dayOfWeek: 5,
+      startSlot: 2,
+      endSlot: 2,
+      subjectCode: '26CS738',
+      room: 'ABIII - F 301',
+    },
+    {
+      id: 'fri-s3-26cs636',
+      dayOfWeek: 5,
+      startSlot: 3,
+      endSlot: 3,
+      subjectCode: '26CS636',
+      room: 'ABIII - F301',
+    },
+    {
+      id: 'fri-s5-26cs631',
+      dayOfWeek: 5,
+      startSlot: 5,
+      endSlot: 5,
+      subjectCode: '26CS631',
+      room: 'ABIII - F301',
+    },
+    {
+      id: 'fri-s6-26cs739',
+      dayOfWeek: 5,
+      startSlot: 6,
+      endSlot: 6,
+      subjectCode: '26CS739',
+      room: 'ABIII - F301',
+    },
+  ];
+
+  return {
+    semesterLabel: 'Semester II · M.Tech CSE (Section A)',
+    advisor: 'Dr. Raghesh Krishnan K',
+    subjects,
+    slots,
+  };
+}
+
+export function loadTimetableConfig(): TimetableConfig {
+  try {
+    const raw = localStorage.getItem(TIMETABLE_KEY);
+    if (!raw) {
+      const defaults = getDefaultTimetableConfig();
+      localStorage.setItem(TIMETABLE_KEY, JSON.stringify(defaults));
+      return defaults;
+    }
+    const parsed = JSON.parse(raw) as Partial<TimetableConfig>;
+    if (!Array.isArray(parsed.subjects) || !Array.isArray(parsed.slots)) {
+      return getDefaultTimetableConfig();
+    }
+    return {
+      semesterLabel: parsed.semesterLabel || 'Semester II · M.Tech CSE (Section A)',
+      advisor: parsed.advisor || 'Dr. Raghesh Krishnan K',
+      subjects: parsed.subjects,
+      slots: parsed.slots,
+    };
+  } catch {
+    return getDefaultTimetableConfig();
+  }
+}
+
+export function saveTimetableConfig(config: TimetableConfig): void {
+  try {
+    localStorage.setItem(TIMETABLE_KEY, JSON.stringify(config));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function loadAttendanceRecords(): AttendanceRecord[] {
+  try {
+    const raw = localStorage.getItem(ATTENDANCE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveAttendanceRecords(records: AttendanceRecord[]): void {
+  try {
+    localStorage.setItem(ATTENDANCE_KEY, JSON.stringify(records));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export interface SubjectAttendanceStats {
+  attended: number;
+  absent: number;
+  cancelled: number;
+  conducted: number; // attended + absent (cancelled classes do not count against you)
+  percentage: number | null; // exact 1-decimal percentage e.g. 75, 83.3, or null if 0 conducted
+  isSafe: boolean; // true when conducted === 0 or attended / conducted >= 0.75
+  safeToMiss: number; // max consecutive future classes you can miss while staying >= 75%
+  neededFor75: number; // consecutive future classes needed to reach >= 75%
+}
+
+export function calculateSubjectAttendance(
+  subjectCode: string,
+  records: AttendanceRecord[]
+): SubjectAttendanceStats {
+  let attended = 0;
+  let absent = 0;
+  let cancelled = 0;
+
+  for (const r of records) {
+    if (r.subjectCode !== subjectCode) continue;
+    if (r.status === 'attended') attended += 1;
+    else if (r.status === 'absent') absent += 1;
+    else if (r.status === 'cancelled') cancelled += 1;
+  }
+
+  const conducted = attended + absent;
+  if (conducted === 0) {
+    return {
+      attended: 0,
+      absent: 0,
+      cancelled,
+      conducted: 0,
+      percentage: null,
+      isSafe: true,
+      safeToMiss: 0,
+      neededFor75: 0,
+    };
+  }
+
+  const ratio = attended / conducted;
+  const percentage = Math.round(ratio * 1000) / 10;
+  const isSafe = ratio >= 0.75;
+  const safeToMiss = isSafe ? Math.max(0, Math.floor((4 * attended - 3 * conducted) / 3)) : 0;
+  const neededFor75 = isSafe ? 0 : Math.max(1, 3 * conducted - 4 * attended);
+
+  return {
+    attended,
+    absent,
+    cancelled,
+    conducted,
+    percentage,
+    isSafe,
+    safeToMiss,
+    neededFor75,
+  };
+}
+
+export function calculateOverallAttendance(records: AttendanceRecord[]): SubjectAttendanceStats {
+  let attended = 0;
+  let absent = 0;
+  let cancelled = 0;
+
+  for (const r of records) {
+    if (r.status === 'attended') attended += 1;
+    else if (r.status === 'absent') absent += 1;
+    else if (r.status === 'cancelled') cancelled += 1;
+  }
+
+  const conducted = attended + absent;
+  if (conducted === 0) {
+    return {
+      attended: 0,
+      absent: 0,
+      cancelled,
+      conducted: 0,
+      percentage: null,
+      isSafe: true,
+      safeToMiss: 0,
+      neededFor75: 0,
+    };
+  }
+
+  const ratio = attended / conducted;
+  const percentage = Math.round(ratio * 1000) / 10;
+  const isSafe = ratio >= 0.75;
+  const safeToMiss = isSafe ? Math.max(0, Math.floor((4 * attended - 3 * conducted) / 3)) : 0;
+  const neededFor75 = isSafe ? 0 : Math.max(1, 3 * conducted - 4 * attended);
+
+  return {
+    attended,
+    absent,
+    cancelled,
+    conducted,
+    percentage,
+    isSafe,
+    safeToMiss,
+    neededFor75,
+  };
+}
+
+export function getDayTimetableSlots(
+  dayOfWeek: number,
+  slots: TimetableSlot[]
+): TimetableSlot[] {
+  return slots
+    .filter((s) => s.dayOfWeek === dayOfWeek)
+    .sort((a, b) => a.startSlot - b.startSlot);
+}
+
+export function getSubjectWeekdays(subjectCode: string, slots: TimetableSlot[]): number[] {
+  const days = new Set<number>();
+  for (const s of slots) {
+    if (s.subjectCode === subjectCode) {
+      days.add(s.dayOfWeek);
+    }
+  }
+  return Array.from(days).sort((a, b) => a - b);
+}
+
+export function getSlotsForSubjectOnDay(
+  subjectCode: string,
+  dayOfWeek: number,
+  slots: TimetableSlot[]
+): TimetableSlot[] {
+  return slots
+    .filter((s) => s.subjectCode === subjectCode && s.dayOfWeek === dayOfWeek)
+    .sort((a, b) => a.startSlot - b.startSlot);
+}
+
+export function formatSlotTimeRange(startSlot: number, endSlot: number): string {
+  const startDef = TIMETABLE_PERIODS.find((p) => p.slot === startSlot);
+  const endDef = TIMETABLE_PERIODS.find((p) => p.slot === endSlot);
+  if (!startDef || !endDef) return `Slot ${startSlot}`;
+  return `${startDef.start}–${endDef.end}`;
+}
+
+export function formatClassSlotsSummary(slotsForDay: TimetableSlot[]): string {
+  if (slotsForDay.length === 0) return '';
+  return slotsForDay
+    .map((s) => {
+      const time = formatSlotTimeRange(s.startSlot, s.endSlot);
+      const prefix = s.isLab ? 'Lab ' : '';
+      return `${prefix}${time}${s.room ? ` (${s.room})` : ''}`;
+    })
+    .join(' · ');
+}
+
+/**
+ * Synchronizes timetable subjects + attended class records into StudyTask items.
+ * - Preserves all manual tasks (NxtWave, LeetCode, C++, DSA, custom tasks).
+ * - Creates or updates one StudyTask per timetable subject with its unique color and default target (30m).
+ * - Populates `scheduledDates` strictly from dates where the user marked at least one class Attended
+ *   (so marking a class Attended immediately generates the "Learn today's topic & make notes" task,
+ *   and if unfinished, carries it into Due From Previous Days).
+ */
+export function syncTimetableTasks(
+  existingTasks: StudyTask[],
+  config: TimetableConfig,
+  attendanceRecords: AttendanceRecord[],
+  todayKey: string = getDateKey()
+): StudyTask[] {
+  const taskMap = new Map<string, StudyTask>();
+  for (const t of existingTasks) {
+    taskMap.set(t.id, t);
+  }
+
+  // Group unique attended dates by subjectCode
+  const attendedDatesBySubject = new Map<string, Set<string>>();
+  for (const rec of attendanceRecords) {
+    if (rec.status !== 'attended') continue;
+    let set = attendedDatesBySubject.get(rec.subjectCode);
+    if (!set) {
+      set = new Set<string>();
+      attendedDatesBySubject.set(rec.subjectCode, set);
+    }
+    set.add(rec.date);
+  }
+
+  const activeSubjectTaskIds = new Set<string>();
+  const syncedTimetableTasks: StudyTask[] = [];
+  const nowIso = new Date().toISOString();
+
+  for (const subject of config.subjects) {
+    const taskId = getTimetableTaskId(subject.code);
+    const daysOfWeek = getSubjectWeekdays(subject.code, config.slots);
+    const attendedDates = Array.from(attendedDatesBySubject.get(subject.code) || []).sort();
+    const shouldBeActive = subject.autoCreateTasks;
+    const existing = taskMap.get(taskId);
+
+    const earliestDate =
+      attendedDates.length > 0 && (!existing?.startDate || attendedDates[0] < existing.startDate)
+        ? attendedDates[0]
+        : existing?.startDate || todayKey;
+
+    if (existing) {
+      activeSubjectTaskIds.add(taskId);
+      // Keep any date already marked completed so history is never lost, plus all attended dates
+      const scheduledSet = new Set<string>([...attendedDates, ...(existing.completedDates || [])]);
+      syncedTimetableTasks.push({
+        ...existing,
+        title: subject.name,
+        category: subject.code,
+        repeat: 'custom',
+        customRepeatMode: 'weekdays',
+        daysOfWeek: daysOfWeek.length > 0 ? daysOfWeek : existing.daysOfWeek || [1],
+        color: subject.color,
+        targetMinutes: Math.max(5, subject.defaultTargetMinutes || existing.targetMinutes || 30),
+        startDate: earliestDate,
+        carryOverMissed: true,
+        source: 'timetable',
+        courseCode: subject.code,
+        scheduledDates: Array.from(scheduledSet).sort(),
+        archived: !shouldBeActive,
+      });
+    } else if (shouldBeActive) {
+      activeSubjectTaskIds.add(taskId);
+      syncedTimetableTasks.push({
+        id: taskId,
+        title: subject.name,
+        category: subject.code,
+        repeat: 'custom',
+        customRepeatMode: 'weekdays',
+        daysOfWeek: daysOfWeek.length > 0 ? daysOfWeek : [1],
+        paused: false,
+        color: subject.color,
+        targetMinutes: Math.max(5, subject.defaultTargetMinutes || 30),
+        startDate: earliestDate,
+        carryOverMissed: true,
+        completedDates: [],
+        skippedDates: [],
+        createdAt: nowIso,
+        archived: false,
+        source: 'timetable',
+        courseCode: subject.code,
+        classTopics: {},
+        scheduledDates: attendedDates,
+      });
+    }
+  }
+
+  // Keep all manual tasks intact, plus archive any removed timetable tasks (preserving session history)
+  const remainingTasks = existingTasks
+    .filter((t) => !activeSubjectTaskIds.has(t.id))
+    .map((t) => (t.source === 'timetable' ? { ...t, archived: true } : t));
+
+  return [...remainingTasks, ...syncedTimetableTasks];
+}
