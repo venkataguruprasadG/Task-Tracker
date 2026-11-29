@@ -1,7 +1,19 @@
 import React, { useMemo, useState } from 'react';
-import { CalendarDays, Check, Plus, RotateCcw, Trash2, X } from 'lucide-react';
+import {
+  CalendarDays,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Minus,
+  Plus,
+  RotateCcw,
+  Trash2,
+  X,
+} from 'lucide-react';
 import {
   AttendanceRecord,
+  StudyTask,
+  SubjectTopicItem,
   TimetableConfig,
   TimetableSlot,
   TimetableSubject,
@@ -9,17 +21,22 @@ import {
 import {
   calculateOverallAttendance,
   calculateSubjectAttendance,
+  calculateSubjectTopicProgress,
   formatSlotTimeRange,
+  getDefaultPlannedTopics,
   getDefaultTimetableConfig,
   getSubjectWeekdays,
+  getTimetableTaskId,
   SUBJECT_COLOR_SWATCHES,
+  SubjectTopicProgress,
   TIMETABLE_DAYS,
   TIMETABLE_PERIODS,
 } from '../utils/timetable';
-import { formatMinutesCompact, generateId } from '../utils/storage';
+import { formatMinutesCompact, formatReadableDate, generateId } from '../utils/storage';
 
 interface TimetableViewProps {
   timetable: TimetableConfig;
+  tasks: StudyTask[];
   attendanceRecords: AttendanceRecord[];
   onUpdateTimetable: (next: TimetableConfig) => void;
   onAddManualAttendance: (subjectCode: string, status: 'attended' | 'absent') => void;
@@ -49,6 +66,7 @@ const GRID_COLUMNS: GridColumn[] = [
 
 export const TimetableView: React.FC<TimetableViewProps> = ({
   timetable,
+  tasks,
   attendanceRecords,
   onUpdateTimetable,
   onAddManualAttendance,
@@ -57,6 +75,8 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
   const todayWeekday = new Date().getDay(); // 0=Sun..6=Sat
 
   const [colorPickerSubjectCode, setColorPickerSubjectCode] = useState<string | null>(null);
+  const [expandedTopicsSubjectCode, setExpandedTopicsSubjectCode] = useState<string | null>(null);
+  const [newTopicDraft, setNewTopicDraft] = useState('');
   const [confirmReset, setConfirmReset] = useState(false);
 
   // Slot editor modal state
@@ -80,6 +100,7 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
   const [newSubFaculty, setNewSubFaculty] = useState('');
   const [newSubColor, setNewSubColor] = useState(SUBJECT_COLOR_SWATCHES[0].hex);
   const [newSubTarget, setNewSubTarget] = useState(30);
+  const [newSubPlannedTopics, setNewSubPlannedTopics] = useState(24);
   const [newSubAuto, setNewSubAuto] = useState(true);
 
   const subjectByCode = useMemo(() => {
@@ -89,6 +110,23 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
     }
     return map;
   }, [timetable.subjects]);
+
+  const subjectTaskMap = useMemo(() => {
+    const map = new Map<string, StudyTask>();
+    for (const t of tasks) {
+      if (t.source === 'timetable' && t.courseCode) {
+        map.set(t.courseCode, t);
+      }
+    }
+    // Fallback by deterministic task ID
+    for (const s of timetable.subjects) {
+      if (!map.has(s.code)) {
+        const matched = tasks.find((t) => t.id === getTimetableTaskId(s.code));
+        if (matched) map.set(s.code, matched);
+      }
+    }
+    return map;
+  }, [tasks, timetable.subjects]);
 
   const autoEnabledCount = useMemo(
     () => timetable.subjects.filter((s) => s.autoCreateTasks).length,
@@ -107,6 +145,27 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
     }
     return map;
   }, [timetable.subjects, attendanceRecords]);
+
+  const subjectTopicProgressMap = useMemo(() => {
+    const map = new Map<string, SubjectTopicProgress>();
+    for (const s of timetable.subjects) {
+      map.set(s.code, calculateSubjectTopicProgress(s, subjectTaskMap.get(s.code)));
+    }
+    return map;
+  }, [timetable.subjects, subjectTaskMap]);
+
+  const overallTopicProgress = useMemo(() => {
+    let completed = 0;
+    let planned = 0;
+    for (const s of timetable.subjects) {
+      const prog = subjectTopicProgressMap.get(s.code);
+      if (!prog) continue;
+      completed += prog.completedTopics;
+      planned += prog.totalPlannedTopics;
+    }
+    const percentage = planned > 0 ? Math.min(100, Math.round((completed / planned) * 100)) : 0;
+    return { completed, planned, percentage };
+  }, [timetable.subjects, subjectTopicProgressMap]);
 
   const subjectsBelow75Count = useMemo(() => {
     let count = 0;
@@ -189,6 +248,45 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
     });
   };
 
+  const handleSetPlannedTopics = (subject: TimetableSubject, nextValue: number) => {
+    const clamped = Math.max(1, Math.min(200, Math.round(nextValue) || 1));
+    updateSubject(subject.code, { plannedTopics: clamped });
+  };
+
+  const handleAddSyllabusTopic = (subject: TimetableSubject, title: string) => {
+    const trimmed = title.trim();
+    if (!trimmed) return;
+    const existingTopics = subject.syllabusTopics || [];
+    const newItem: SubjectTopicItem = {
+      id: generateId(),
+      title: trimmed,
+      completed: false,
+    };
+    const nextTopics = [...existingTopics, newItem];
+    const currentPlanned = subject.plannedTopics ?? getDefaultPlannedTopics(subject.code);
+    updateSubject(subject.code, {
+      syllabusTopics: nextTopics,
+      plannedTopics: Math.max(currentPlanned, nextTopics.length),
+    });
+    setNewTopicDraft('');
+  };
+
+  const handleToggleSyllabusTopic = (subject: TimetableSubject, topicId: string) => {
+    const existingTopics = subject.syllabusTopics || [];
+    updateSubject(subject.code, {
+      syllabusTopics: existingTopics.map((item) =>
+        item.id === topicId ? { ...item, completed: !item.completed } : item
+      ),
+    });
+  };
+
+  const handleDeleteSyllabusTopic = (subject: TimetableSubject, topicId: string) => {
+    const existingTopics = subject.syllabusTopics || [];
+    updateSubject(subject.code, {
+      syllabusTopics: existingTopics.filter((item) => item.id !== topicId),
+    });
+  };
+
   const handleAddSubject = (e: React.FormEvent) => {
     e.preventDefault();
     const cleanCode = newSubCode.trim().toUpperCase();
@@ -204,6 +302,8 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
       color: newSubColor,
       autoCreateTasks: newSubAuto,
       defaultTargetMinutes: Math.max(5, Number(newSubTarget) || 30),
+      plannedTopics: Math.max(1, Math.min(200, Number(newSubPlannedTopics) || 24)),
+      syllabusTopics: [],
     };
 
     onUpdateTimetable({
@@ -216,6 +316,7 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
     setNewSubShortName('');
     setNewSubFaculty('');
     setNewSubTarget(30);
+    setNewSubPlannedTopics(24);
     setNewSubAuto(true);
     setSubjectModalOpen(false);
   };
@@ -279,8 +380,8 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
         </div>
       </div>
 
-      {/* Live 75% Semester Attendance Overview Strip */}
-      <section className="grid grid-cols-1 sm:grid-cols-3 bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-slate-800">
+      {/* Live 75% Semester Attendance & Topic Progress Overview Strip */}
+      <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden">
         <div className="p-5 space-y-1">
           <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
             Overall Attendance
@@ -301,7 +402,7 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
           </div>
         </div>
 
-        <div className="p-5 space-y-1">
+        <div className="p-5 space-y-1 border-t sm:border-t-0 sm:border-l border-slate-200 dark:border-slate-800">
           <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
             Classes Attended
           </div>
@@ -317,7 +418,7 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
           </div>
         </div>
 
-        <div className="p-5 space-y-1">
+        <div className="p-5 space-y-1 border-t lg:border-t-0 lg:border-l border-slate-200 dark:border-slate-800">
           <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
             75% Safety Guard
           </div>
@@ -330,10 +431,30 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
           </div>
           <div className="text-xs text-slate-500 dark:text-slate-400">
             {overallAttendance.conducted === 0
-              ? 'Mark classes Attended on Today to start tracking'
+              ? 'Mark classes Attended on Today to start'
               : subjectsBelow75Count === 0
-              ? 'Every recorded subject is at or above 75%'
-              : `${subjectsBelow75Count} ${subjectsBelow75Count === 1 ? 'subject needs' : 'subjects need'} catch-up classes`}
+              ? 'Every recorded subject is ≥ 75%'
+              : `${subjectsBelow75Count} ${subjectsBelow75Count === 1 ? 'subject needs' : 'subjects need'} catch-up`}
+          </div>
+        </div>
+
+        <div className="p-5 space-y-1.5 border-t sm:border-l lg:border-t-0 border-slate-200 dark:border-slate-800">
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            Semester Topics
+          </div>
+          <div className="flex items-baseline gap-2">
+            <span className="text-2xl font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+              {overallTopicProgress.percentage}%
+            </span>
+            <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+              {overallTopicProgress.completed} / {overallTopicProgress.planned}
+            </span>
+          </div>
+          <div className="w-full h-1.5 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
+            <div
+              className="h-full bg-teal-600 dark:bg-teal-400 rounded-full transition-all duration-300"
+              style={{ width: `${overallTopicProgress.percentage}%` }}
+            />
           </div>
         </div>
       </section>
@@ -524,11 +645,11 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              Subjects, Attendance &amp; Auto-Tasks
+              Subjects, Attendance &amp; Topic Progress
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              {autoEnabledCount} of {timetable.subjects.length} subjects generate a 30m &ldquo;Learn
-              today&apos;s topic &amp; make notes&rdquo; task immediately when marked Attended.
+              {autoEnabledCount} of {timetable.subjects.length} subjects auto-generate review tasks
+              when attended. Click any topic ring to plan or check off syllabus topics.
             </p>
           </div>
 
@@ -575,12 +696,24 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
                 ? weekdays.map((d) => WEEKDAY_SHORT[d]).join(', ')
                 : 'No slots assigned';
             const isPickingColor = colorPickerSubjectCode === subj.code;
+            const isTopicsExpanded = expandedTopicsSubjectCode === subj.code;
             const stats = subjectAttendanceMap.get(subj.code);
             const pctValue = stats?.percentage ?? 0;
+            const subjTask = subjectTaskMap.get(subj.code);
+            const topicProg =
+              subjectTopicProgressMap.get(subj.code) ||
+              calculateSubjectTopicProgress(subj, subjTask);
+            const ringRadius = 15;
+            const ringCircumference = 2 * Math.PI * ringRadius;
+            const ringOffset = ringCircumference * (1 - topicProg.percentage / 100);
+            const syllabusList = subj.syllabusTopics || [];
+            const completedClassDates = [...(subjTask?.completedDates || [])].sort((a, b) =>
+              b.localeCompare(a)
+            );
 
             return (
               <div key={subj.code} className="px-5 py-4 space-y-3">
-                <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
                   <div className="flex items-start gap-3.5 min-w-0 flex-1">
                     {/* Clickable Subject Color Dot */}
                     <button
@@ -705,8 +838,86 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
                     </div>
                   </div>
 
+                  {/* Compact Per-Subject Topic Progress Ring + Readout */}
+                  <div className="pl-8 lg:pl-0 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNewTopicDraft('');
+                        setExpandedTopicsSubjectCode(isTopicsExpanded ? null : subj.code);
+                      }}
+                      aria-expanded={isTopicsExpanded}
+                      title={`Manage planned topics for ${subj.name} (${topicProg.completedTopics} of ${topicProg.totalPlannedTopics} completed)`}
+                      className={`group flex items-center gap-3 px-2.5 py-1.5 -mx-2.5 lg:mx-0 rounded-xl transition-colors cursor-pointer text-left ${
+                        isTopicsExpanded
+                          ? 'bg-slate-100/90 dark:bg-slate-800/70'
+                          : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                      }`}
+                    >
+                      <div className="relative w-10 h-10 shrink-0 flex items-center justify-center">
+                        <svg
+                          viewBox="0 0 38 38"
+                          className="w-10 h-10 -rotate-90"
+                          aria-hidden="true"
+                        >
+                          <circle
+                            cx="19"
+                            cy="19"
+                            r={ringRadius}
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="3.5"
+                            className="text-slate-100 dark:text-slate-800"
+                          />
+                          <circle
+                            cx="19"
+                            cy="19"
+                            r={ringRadius}
+                            fill="none"
+                            stroke={subj.color}
+                            strokeWidth="3.5"
+                            strokeLinecap="round"
+                            strokeDasharray={ringCircumference}
+                            strokeDashoffset={ringOffset}
+                            className="transition-[stroke-dashoffset] duration-300 ease-out"
+                          />
+                        </svg>
+                        <span className="absolute text-[10px] font-mono tabular-nums font-semibold text-slate-800 dark:text-slate-100">
+                          {topicProg.percentage}%
+                        </span>
+                      </div>
+
+                      <div className="min-w-[116px]">
+                        <div className="flex items-center gap-1.5 text-xs">
+                          <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100">
+                            {topicProg.completedTopics}/{topicProg.totalPlannedTopics}
+                          </span>
+                          <span className="text-slate-500 dark:text-slate-400">topics</span>
+                        </div>
+                        <div className="flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          <span className="truncate">
+                            {topicProg.remainingTopics === 0
+                              ? 'All done'
+                              : `${topicProg.remainingTopics} left`}
+                          </span>
+                          <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                            ·
+                          </span>
+                          <span className="inline-flex items-center gap-0.5 font-medium text-slate-600 dark:text-slate-300 group-hover:text-teal-700 dark:group-hover:text-teal-400 transition-colors whitespace-nowrap">
+                            <span>{isTopicsExpanded ? 'Hide' : 'Plan'}</span>
+                            {isTopicsExpanded ? (
+                              <ChevronUp className="w-3 h-3" />
+                            ) : (
+                              <ChevronDown className="w-3 h-3" />
+                            )}
+                          </span>
+                        </div>
+                      </div>
+                    </button>
+                  </div>
+
                   {/* Controls: Review Target, Auto-Task Switch, Delete */}
-                  <div className="flex items-center gap-2.5 pl-8 md:pl-0 flex-wrap shrink-0">
+                  <div className="flex items-center gap-2.5 pl-8 lg:pl-0 flex-wrap shrink-0">
                     <label className="inline-flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
                       <span>Target</span>
                       <select
@@ -753,6 +964,200 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
                     </button>
                   </div>
                 </div>
+
+                {/* Expandable Inline Topic Progress & Planned Syllabus Drawer */}
+                {isTopicsExpanded && (
+                  <div className="pl-8 pt-3 border-t border-slate-100 dark:border-slate-800/80 space-y-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="flex-1 max-w-md space-y-1.5">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-medium text-slate-700 dark:text-slate-300">
+                            Semester Topic Progress
+                          </span>
+                          <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                            {topicProg.completedTopics} / {topicProg.totalPlannedTopics} completed (
+                            {topicProg.percentage}%)
+                          </span>
+                        </div>
+                        <div className="w-full h-2 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden">
+                          <div
+                            className="h-full rounded-full transition-all duration-300"
+                            style={{
+                              width: `${topicProg.percentage}%`,
+                              backgroundColor: subj.color,
+                            }}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="text-xs text-slate-500 dark:text-slate-400">
+                          Planned topics
+                        </span>
+                        <div className="inline-flex items-center border border-slate-200 dark:border-slate-700 rounded-lg bg-slate-50 dark:bg-[#0D1117] overflow-hidden">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleSetPlannedTopics(
+                                subj,
+                                (subj.plannedTopics ?? getDefaultPlannedTopics(subj.code)) - 1
+                              )
+                            }
+                            aria-label={`Decrease planned topics for ${subj.name}`}
+                            className="px-2 py-1.5 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                          >
+                            <Minus className="w-3 h-3" />
+                          </button>
+                          <input
+                            type="number"
+                            min={1}
+                            max={200}
+                            aria-label={`Total planned topics for ${subj.name}`}
+                            value={subj.plannedTopics ?? getDefaultPlannedTopics(subj.code)}
+                            onChange={(e) =>
+                              handleSetPlannedTopics(subj, Number(e.target.value))
+                            }
+                            className="w-12 text-center bg-transparent text-xs font-mono tabular-nums font-medium text-slate-900 dark:text-slate-100 focus:outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleSetPlannedTopics(
+                                subj,
+                                (subj.plannedTopics ?? getDefaultPlannedTopics(subj.code)) + 1
+                              )
+                            }
+                            aria-label={`Increase planned topics for ${subj.name}`}
+                            className="px-2 py-1.5 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                          >
+                            <Plus className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Add Planned Syllabus Topic Input */}
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        handleAddSyllabusTopic(subj, newTopicDraft);
+                      }}
+                      className="flex items-center gap-2 max-w-lg"
+                    >
+                      <input
+                        type="text"
+                        value={newTopicDraft}
+                        onChange={(e) => setNewTopicDraft(e.target.value)}
+                        placeholder={`Add planned ${subj.shortName} topic (e.g. Unit 1 overview)...`}
+                        className="flex-1 bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-teal-500"
+                      />
+                      <button
+                        type="submit"
+                        disabled={!newTopicDraft.trim()}
+                        className="px-3 py-1.5 bg-teal-700 hover:bg-teal-600 disabled:opacity-40 text-white text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        Add Topic
+                      </button>
+                    </form>
+
+                    {/* Planned Syllabus Checklist + Synced Completed Class Topics */}
+                    {syllabusList.length > 0 || completedClassDates.length > 0 ? (
+                      <div className="space-y-1.5 pt-0.5">
+                        {syllabusList.map((topic) => (
+                          <div
+                            key={topic.id}
+                            className="group flex items-center justify-between gap-2 py-1 text-xs"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => handleToggleSyllabusTopic(subj, topic.id)}
+                              className="flex items-center gap-2.5 min-w-0 text-left cursor-pointer"
+                            >
+                              <span
+                                className={`w-4 h-4 rounded flex items-center justify-center shrink-0 border transition-colors ${
+                                  topic.completed
+                                    ? 'border-transparent text-white'
+                                    : 'border-slate-300 dark:border-slate-600 bg-white dark:bg-[#0D1117]'
+                                }`}
+                                style={
+                                  topic.completed ? { backgroundColor: subj.color } : undefined
+                                }
+                              >
+                                {topic.completed && <Check className="w-2.5 h-2.5 stroke-[3]" />}
+                              </span>
+                              <span
+                                className={
+                                  topic.completed
+                                    ? 'line-through text-slate-400 dark:text-slate-500 truncate'
+                                    : 'text-slate-800 dark:text-slate-200 truncate'
+                                }
+                              >
+                                {topic.title}
+                              </span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteSyllabusTopic(subj, topic.id)}
+                              aria-label={`Delete topic ${topic.title}`}
+                              className="p-1 text-slate-300 dark:text-slate-600 hover:text-rose-600 dark:hover:text-rose-400 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer shrink-0"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
+
+                        {completedClassDates.length > 0 && (
+                          <div className="pt-1 space-y-1">
+                            <div className="text-[11px] font-medium text-slate-400 dark:text-slate-500">
+                              Completed from attended classes ({completedClassDates.length})
+                            </div>
+                            {completedClassDates.slice(0, 5).map((dateKey) => {
+                              const loggedTopic = subjTask?.classTopics?.[dateKey];
+                              return (
+                                <div
+                                  key={dateKey}
+                                  className="flex items-center gap-2.5 py-0.5 text-xs text-slate-500 dark:text-slate-400"
+                                >
+                                  <span
+                                    className="w-4 h-4 rounded flex items-center justify-center shrink-0 text-white"
+                                    style={{ backgroundColor: subj.color }}
+                                  >
+                                    <Check className="w-2.5 h-2.5 stroke-[3]" />
+                                  </span>
+                                  <span className="font-mono tabular-nums text-[11px] text-slate-400 dark:text-slate-500 shrink-0">
+                                    {formatReadableDate(dateKey)}
+                                  </span>
+                                  <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                                    ·
+                                  </span>
+                                  <span className="truncate">
+                                    {loggedTopic || 'Class topic & notes completed'}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                            {completedClassDates.length > 5 && (
+                              <div className="text-[11px] text-slate-400 dark:text-slate-500 pl-6">
+                                +{completedClassDates.length - 5} earlier completed class topics
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <p className="text-xs text-slate-400 dark:text-slate-500">
+                        Completed class tasks from Today automatically count toward progress, or add
+                        planned syllabus topics above.
+                        {topicProg.inProgressClassTopics > 0
+                          ? ` (${topicProg.inProgressClassTopics} attended ${
+                              topicProg.inProgressClassTopics === 1 ? 'class topic' : 'class topics'
+                            } currently open on Today.)`
+                          : ''}
+                      </p>
+                    )}
+                  </div>
+                )}
 
                 {/* Inline Subject Color Picker */}
                 {isPickingColor && (
@@ -1093,31 +1498,50 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
                 </div>
               </div>
 
-              <div className="flex items-center justify-between gap-4 pt-1">
-                <label className="flex items-center gap-2 cursor-pointer">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                <div className="space-y-1">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Planned Semester Topics
+                  </label>
                   <input
-                    type="checkbox"
-                    checked={newSubAuto}
-                    onChange={(e) => setNewSubAuto(e.target.checked)}
-                    className="rounded border-slate-300 accent-teal-600"
+                    type="number"
+                    min={1}
+                    max={200}
+                    value={newSubPlannedTopics}
+                    onChange={(e) => setNewSubPlannedTopics(Number(e.target.value))}
+                    className="w-full bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-2 text-sm font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:outline-none"
                   />
-                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                    Auto-create daily review tasks
-                  </span>
-                </label>
+                </div>
 
-                <select
-                  value={newSubTarget}
-                  onChange={(e) => setNewSubTarget(Number(e.target.value))}
-                  className="bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100"
-                >
-                  {TARGET_OPTIONS.map((m) => (
-                    <option key={m} value={m}>
-                      {formatMinutesCompact(m)}/day
-                    </option>
-                  ))}
-                </select>
+                <div className="space-y-1">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Daily Review Target
+                  </label>
+                  <select
+                    value={newSubTarget}
+                    onChange={(e) => setNewSubTarget(Number(e.target.value))}
+                    className="w-full bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-2 text-sm font-mono tabular-nums text-slate-900 dark:text-slate-100"
+                  >
+                    {TARGET_OPTIONS.map((m) => (
+                      <option key={m} value={m}>
+                        {formatMinutesCompact(m)}/day
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
+
+              <label className="flex items-center gap-2 cursor-pointer pt-0.5">
+                <input
+                  type="checkbox"
+                  checked={newSubAuto}
+                  onChange={(e) => setNewSubAuto(e.target.checked)}
+                  className="rounded border-slate-300 accent-teal-600"
+                />
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Auto-create daily review tasks when attended
+                </span>
+              </label>
 
               <div className="pt-2 flex items-center justify-end gap-2">
                 <button

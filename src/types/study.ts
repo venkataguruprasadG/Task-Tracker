@@ -43,6 +43,12 @@ export interface AttendanceRecord {
   updatedAt: string; // ISO timestamp
 }
 
+export interface SubjectTopicItem {
+  id: string;
+  title: string;
+  completed: boolean;
+}
+
 export interface TimetableSubject {
   code: string; // e.g. '26CS632'
   name: string; // e.g. 'Distributed Systems'
@@ -52,6 +58,8 @@ export interface TimetableSubject {
   color: string; // Unique hex color per subject
   autoCreateTasks: boolean; // Automatically generate "Learn today's topic & make notes" task when attended
   defaultTargetMinutes: number; // Default 30m review target (flexible to extend)
+  plannedTopics?: number; // Total planned semester topics for progress tracking
+  syllabusTopics?: SubjectTopicItem[]; // Optional named syllabus topic checklist
 }
 
 export interface TimetableSlot {

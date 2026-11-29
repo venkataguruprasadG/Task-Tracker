@@ -56,6 +56,20 @@ export function getTimetableTaskId(courseCode: string): string {
   return `timetable-task-${slug}`;
 }
 
+const DEFAULT_PLANNED_TOPICS_BY_CODE: Record<string, number> = {
+  '26CS632': 30,
+  '26CS636': 30,
+  '26CS631': 30,
+  '26CS738': 24,
+  '26CS739': 24,
+  '26CDS611': 15,
+  '26CUL500': 12,
+};
+
+export function getDefaultPlannedTopics(courseCode: string): number {
+  return DEFAULT_PLANNED_TOPICS_BY_CODE[courseCode.toUpperCase()] ?? 24;
+}
+
 export function getDefaultTimetableConfig(): TimetableConfig {
   const subjects: TimetableSubject[] = [
     {
@@ -67,6 +81,8 @@ export function getDefaultTimetableConfig(): TimetableConfig {
       color: '#EA580C',
       autoCreateTasks: true,
       defaultTargetMinutes: 30,
+      plannedTopics: 30,
+      syllabusTopics: [],
     },
     {
       code: '26CS636',
@@ -77,6 +93,8 @@ export function getDefaultTimetableConfig(): TimetableConfig {
       color: '#0891B2',
       autoCreateTasks: true,
       defaultTargetMinutes: 30,
+      plannedTopics: 30,
+      syllabusTopics: [],
     },
     {
       code: '26CS631',
@@ -86,6 +104,8 @@ export function getDefaultTimetableConfig(): TimetableConfig {
       color: '#DB2777',
       autoCreateTasks: true,
       defaultTargetMinutes: 30,
+      plannedTopics: 30,
+      syllabusTopics: [],
     },
     {
       code: '26CS738',
@@ -96,6 +116,8 @@ export function getDefaultTimetableConfig(): TimetableConfig {
       color: '#16A34A',
       autoCreateTasks: true,
       defaultTargetMinutes: 30,
+      plannedTopics: 24,
+      syllabusTopics: [],
     },
     {
       code: '26CS739',
@@ -106,6 +128,8 @@ export function getDefaultTimetableConfig(): TimetableConfig {
       color: '#4F46E5',
       autoCreateTasks: true,
       defaultTargetMinutes: 30,
+      plannedTopics: 24,
+      syllabusTopics: [],
     },
     {
       code: '26CDS611',
@@ -115,6 +139,8 @@ export function getDefaultTimetableConfig(): TimetableConfig {
       color: '#CA8A04',
       autoCreateTasks: true,
       defaultTargetMinutes: 30,
+      plannedTopics: 15,
+      syllabusTopics: [],
     },
     {
       code: '26CUL500',
@@ -124,6 +150,8 @@ export function getDefaultTimetableConfig(): TimetableConfig {
       color: '#64748B',
       autoCreateTasks: false,
       defaultTargetMinutes: 20,
+      plannedTopics: 12,
+      syllabusTopics: [],
     },
   ];
 
@@ -336,7 +364,14 @@ export function loadTimetableConfig(): TimetableConfig {
     return {
       semesterLabel: parsed.semesterLabel || 'Semester II · M.Tech CSE (Section A)',
       advisor: parsed.advisor || 'Dr. Raghesh Krishnan K',
-      subjects: parsed.subjects,
+      subjects: parsed.subjects.map((subj) => ({
+        ...subj,
+        plannedTopics:
+          typeof subj.plannedTopics === 'number' && subj.plannedTopics > 0
+            ? Math.round(subj.plannedTopics)
+            : getDefaultPlannedTopics(subj.code),
+        syllabusTopics: Array.isArray(subj.syllabusTopics) ? subj.syllabusTopics : [],
+      })),
       slots: parsed.slots,
     };
   } catch {
@@ -469,6 +504,62 @@ export function calculateOverallAttendance(records: AttendanceRecord[]): Subject
     isSafe,
     safeToMiss,
     neededFor75,
+  };
+}
+
+export interface SubjectTopicProgress {
+  completedFromClasses: number;
+  completedFromSyllabus: number;
+  completedTopics: number;
+  totalPlannedTopics: number;
+  remainingTopics: number;
+  percentage: number; // 0..100 integer
+  inProgressClassTopics: number;
+}
+
+export function calculateSubjectTopicProgress(
+  subject: TimetableSubject,
+  task?: StudyTask
+): SubjectTopicProgress {
+  const configuredPlanned = Math.max(
+    1,
+    typeof subject.plannedTopics === 'number' && subject.plannedTopics > 0
+      ? Math.round(subject.plannedTopics)
+      : getDefaultPlannedTopics(subject.code)
+  );
+  const syllabusTopics = Array.isArray(subject.syllabusTopics) ? subject.syllabusTopics : [];
+  const completedFromSyllabus = syllabusTopics.filter((t) => t.completed).length;
+
+  const completedDates = task?.completedDates || [];
+  const skippedSet = new Set(task?.skippedDates || []);
+  const completedSet = new Set(completedDates);
+  const completedFromClasses = completedDates.length;
+
+  const scheduledDates = task?.scheduledDates || [];
+  const inProgressClassTopics = scheduledDates.filter(
+    (d) => !completedSet.has(d) && !skippedSet.has(d)
+  ).length;
+
+  const completedTopics = completedFromSyllabus + completedFromClasses;
+  const totalPlannedTopics = Math.max(
+    configuredPlanned,
+    syllabusTopics.length + completedFromClasses,
+    completedTopics
+  );
+  const remainingTopics = Math.max(0, totalPlannedTopics - completedTopics);
+  const percentage =
+    totalPlannedTopics > 0
+      ? Math.min(100, Math.round((completedTopics / totalPlannedTopics) * 100))
+      : 0;
+
+  return {
+    completedFromClasses,
+    completedFromSyllabus,
+    completedTopics,
+    totalPlannedTopics,
+    remainingTopics,
+    percentage,
+    inProgressClassTopics,
   };
 }
 

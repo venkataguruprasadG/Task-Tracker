@@ -1263,6 +1263,7 @@ export default function App() {
         {activeTab === 'timetable' && (
           <TimetableView
             timetable={timetable}
+            tasks={tasks}
             attendanceRecords={attendanceRecords}
             onUpdateTimetable={handleUpdateTimetable}
             onAddManualAttendance={handleAddManualAttendance}
