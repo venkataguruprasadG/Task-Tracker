@@ -73,11 +73,60 @@ export interface TimetableSlot {
   isLab?: boolean;
 }
 
+export interface TimetableOverride {
+  id: string;
+  title: string; // e.g. "Faculty swap (Dec 1–Dec 3)" or "Exam week temp timetable"
+  startDate: string; // YYYY-MM-DD inclusive
+  endDate: string; // YYYY-MM-DD inclusive
+  mode: 'replace_days' | 'patch_slots';
+  slots: TimetableSlot[];
+  cancelledBaseSlotIds?: string[]; // Optional base slot IDs cancelled during this temporary range
+  affectedWeekdays?: number[]; // Weekdays replaced when mode === 'replace_days'
+  createdAt: string;
+}
+
 export interface TimetableConfig {
   semesterLabel: string;
   advisor: string;
   subjects: TimetableSubject[];
   slots: TimetableSlot[];
+  overrides?: TimetableOverride[];
+}
+
+export interface ParsedTimetableSubject {
+  code: string;
+  name: string;
+  shortName?: string;
+  faculty?: string;
+}
+
+export interface ParsedTimetableSlot {
+  dayOfWeek: number; // 1=Mon..6=Sat
+  startSlot: number; // 2..10
+  endSlot: number; // 2..10
+  subjectCode: string;
+  label?: string;
+  room?: string;
+  isLab?: boolean;
+}
+
+export interface ParsedRemovedSlot {
+  dayOfWeek: number;
+  startSlot: number;
+  endSlot: number;
+  subjectCode?: string;
+}
+
+export interface ParsedTimetableResponse {
+  summary: string;
+  detectedScope: 'permanent' | 'temporary';
+  suggestedStartDate?: string;
+  suggestedEndDate?: string;
+  isPartialUpdate: boolean;
+  affectedWeekdays: number[];
+  subjects: ParsedTimetableSubject[];
+  slots: ParsedTimetableSlot[];
+  removedSlots: ParsedRemovedSlot[];
 }
 
 export interface StudySession {

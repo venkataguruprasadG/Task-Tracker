@@ -1,11 +1,13 @@
 import {
   AttendanceRecord,
+  ParsedTimetableResponse,
   StudyTask,
   TimetableConfig,
+  TimetableOverride,
   TimetableSlot,
   TimetableSubject,
 } from '../types/study';
-import { getDateKey } from './storage';
+import { generateId, getDateKey, getWeekdayOfDateKey } from './storage';
 
 const TIMETABLE_KEY = 'daily_study_timetable_v1';
 const ATTENDANCE_KEY = 'daily_study_attendance_v1';
@@ -34,6 +36,11 @@ export const TIMETABLE_DAYS: { dayOfWeek: number; name: string; short: string }[
   { dayOfWeek: 3, name: 'Wednesday', short: 'Wed' },
   { dayOfWeek: 4, name: 'Thursday', short: 'Thu' },
   { dayOfWeek: 5, name: 'Friday', short: 'Fri' },
+];
+
+export const ALL_TIMETABLE_DAYS: { dayOfWeek: number; name: string; short: string }[] = [
+  ...TIMETABLE_DAYS,
+  { dayOfWeek: 6, name: 'Saturday', short: 'Sat' },
 ];
 
 export const SUBJECT_COLOR_SWATCHES: { name: string; hex: string }[] = [
@@ -346,6 +353,7 @@ export function getDefaultTimetableConfig(): TimetableConfig {
     advisor: 'Dr. Raghesh Krishnan K',
     subjects,
     slots,
+    overrides: [],
   };
 }
 
@@ -373,6 +381,7 @@ export function loadTimetableConfig(): TimetableConfig {
         syllabusTopics: Array.isArray(subj.syllabusTopics) ? subj.syllabusTopics : [],
       })),
       slots: parsed.slots,
+      overrides: Array.isArray(parsed.overrides) ? parsed.overrides : [],
     };
   } catch {
     return getDefaultTimetableConfig();
@@ -572,6 +581,100 @@ export function getDayTimetableSlots(
     .sort((a, b) => a.startSlot - b.startSlot);
 }
 
+function slotsOverlap(a: { startSlot: number; endSlot: number }, b: { startSlot: number; endSlot: number }): boolean {
+  return a.startSlot <= b.endSlot && b.startSlot <= a.endSlot;
+}
+
+function applyOverrideToDaySlots(
+  baseSlots: TimetableSlot[],
+  dayOfWeek: number,
+  override: TimetableOverride
+): TimetableSlot[] {
+  const overrideDaySlots = override.slots.filter((s) => s.dayOfWeek === dayOfWeek);
+  const cancelledIds = new Set(override.cancelledBaseSlotIds || []);
+
+  if (override.mode === 'replace_days') {
+    const explicitWeekdays =
+      Array.isArray(override.affectedWeekdays) && override.affectedWeekdays.length > 0
+        ? new Set(override.affectedWeekdays)
+        : new Set(override.slots.map((s) => s.dayOfWeek));
+    if (!explicitWeekdays.has(dayOfWeek)) {
+      return baseSlots;
+    }
+    return [...overrideDaySlots].sort((a, b) => a.startSlot - b.startSlot);
+  }
+
+  // patch_slots mode: remove explicitly cancelled slots + any slot overlapped by a patched slot
+  let current = baseSlots.filter((s) => !cancelledIds.has(s.id));
+  for (const patchSlot of overrideDaySlots) {
+    current = current.filter((s) => !slotsOverlap(s, patchSlot));
+    current.push(patchSlot);
+  }
+  return current.sort((a, b) => a.startSlot - b.startSlot);
+}
+
+/**
+ * Resolves the effective class slots for a specific calendar date (YYYY-MM-DD),
+ * layering any active temporary overrides on top of the permanent weekly schedule.
+ */
+export function getEffectiveSlotsForDate(
+  dateKey: string,
+  config: TimetableConfig
+): { slots: TimetableSlot[]; activeOverrides: TimetableOverride[] } {
+  const dayOfWeek = getWeekdayOfDateKey(dateKey);
+  let resolved = getDayTimetableSlots(dayOfWeek, config.slots);
+
+  const activeOverrides = (config.overrides || [])
+    .filter((ov) => ov.startDate <= dateKey && dateKey <= ov.endDate)
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
+  for (const ov of activeOverrides) {
+    resolved = applyOverrideToDaySlots(resolved, dayOfWeek, ov);
+  }
+
+  return { slots: resolved, activeOverrides };
+}
+
+export function getEffectiveSlotsForSubjectOnDay(
+  subjectCode: string,
+  dateKey: string,
+  config: TimetableConfig
+): TimetableSlot[] {
+  const { slots } = getEffectiveSlotsForDate(dateKey, config);
+  return slots
+    .filter((s) => s.subjectCode === subjectCode)
+    .sort((a, b) => a.startSlot - b.startSlot);
+}
+
+/**
+ * Computes how a given weekday looks when previewing a specific temporary override
+ * (or viewing the base permanent schedule when previewOverride is null).
+ */
+export function getSlotsForWeekdayWithOverride(
+  dayOfWeek: number,
+  config: TimetableConfig,
+  previewOverride: TimetableOverride | null
+): { slots: TimetableSlot[]; overriddenSlotIds: Set<string> } {
+  const base = getDayTimetableSlots(dayOfWeek, config.slots);
+  if (!previewOverride) {
+    return { slots: base, overriddenSlotIds: new Set() };
+  }
+  const resolved = applyOverrideToDaySlots(base, dayOfWeek, previewOverride);
+  const baseKeySet = new Set(
+    base.map(
+      (s) => `${s.startSlot}-${s.endSlot}-${s.subjectCode}-${s.room || ''}-${Boolean(s.isLab)}`
+    )
+  );
+  const overriddenSlotIds = new Set<string>();
+  for (const s of resolved) {
+    const key = `${s.startSlot}-${s.endSlot}-${s.subjectCode}-${s.room || ''}-${Boolean(s.isLab)}`;
+    if (!baseKeySet.has(key)) {
+      overriddenSlotIds.add(s.id);
+    }
+  }
+  return { slots: resolved, overriddenSlotIds };
+}
+
 export function getSubjectWeekdays(subjectCode: string, slots: TimetableSlot[]): number[] {
   const days = new Set<number>();
   for (const s of slots) {
@@ -709,4 +812,372 @@ export function syncTimetableTasks(
     .map((t) => (t.source === 'timetable' ? { ...t, archived: true } : t));
 
   return [...remainingTasks, ...syncedTimetableTasks];
+}
+
+export interface TimetableSlotDiffItem {
+  kind: 'added' | 'changed' | 'removed';
+  dayOfWeek: number;
+  startSlot: number;
+  endSlot: number;
+  before?: TimetableSlot;
+  after?: TimetableSlot;
+}
+
+export interface TimetableDiffResult {
+  added: TimetableSlotDiffItem[];
+  changed: TimetableSlotDiffItem[];
+  removed: TimetableSlotDiffItem[];
+  totalChanges: number;
+  newSubjects: TimetableSubject[];
+  mergedSubjects: TimetableSubject[];
+  nextPermanentSlots: TimetableSlot[];
+  overrideSlots: TimetableSlot[];
+  cancelledBaseSlotIds: string[];
+  affectedWeekdays: number[];
+}
+
+function normalizeSlotIdentity(slot: {
+  dayOfWeek: number;
+  startSlot: number;
+  endSlot: number;
+  subjectCode: string;
+  room?: string;
+  isLab?: boolean;
+}): string {
+  return [
+    slot.dayOfWeek,
+    slot.startSlot,
+    slot.endSlot,
+    slot.subjectCode.toUpperCase(),
+    (slot.room || '').trim().toLowerCase(),
+    Boolean(slot.isLab) ? '1' : '0',
+  ].join('|');
+}
+
+function buildStableSlotId(
+  prefix: string,
+  slot: { dayOfWeek: number; startSlot: number; endSlot: number; subjectCode: string; isLab?: boolean }
+): string {
+  const slug = slot.subjectCode.toLowerCase().replace(/[^a-z0-9]/g, '') || 'slot';
+  return `${prefix}-d${slot.dayOfWeek}-s${slot.startSlot}-${slot.endSlot}-${slug}${slot.isLab ? '-lab' : ''}`;
+}
+
+export function computeTimetableDiff(
+  current: TimetableConfig,
+  parsed: ParsedTimetableResponse,
+  options: { partialUpdate: boolean }
+): TimetableDiffResult {
+  // 1. Merge subjects (preserve existing colors, targets, plannedTopics, syllabusTopics)
+  const existingByCode = new Map<string, TimetableSubject>();
+  for (const s of current.subjects) {
+    existingByCode.set(s.code.toUpperCase(), s);
+  }
+
+  const usedColors = new Set(current.subjects.map((s) => s.color.toLowerCase()));
+  const pickUnusedColor = (): string => {
+    const candidate = SUBJECT_COLOR_SWATCHES.find((c) => !usedColors.has(c.hex.toLowerCase()));
+    const chosen = candidate ? candidate.hex : SUBJECT_COLOR_SWATCHES[usedColors.size % SUBJECT_COLOR_SWATCHES.length].hex;
+    usedColors.add(chosen.toLowerCase());
+    return chosen;
+  };
+
+  const newSubjects: TimetableSubject[] = [];
+  const mergedSubjects = [...current.subjects];
+
+  const ensureSubject = (codeRaw: string, name?: string, shortName?: string, faculty?: string) => {
+    const code = codeRaw.trim().toUpperCase();
+    if (!code || code === 'MENTORING') return;
+    if (existingByCode.has(code)) return;
+    const displayName = (name || code).trim();
+    const created: TimetableSubject = {
+      code,
+      name: displayName,
+      shortName: (shortName || displayName).trim().slice(0, 18),
+      faculty: faculty?.trim() || undefined,
+      color: pickUnusedColor(),
+      autoCreateTasks: true,
+      defaultTargetMinutes: 30,
+      plannedTopics: getDefaultPlannedTopics(code),
+      syllabusTopics: [],
+    };
+    existingByCode.set(code, created);
+    newSubjects.push(created);
+    mergedSubjects.push(created);
+  };
+
+  for (const s of parsed.subjects) {
+    ensureSubject(s.code, s.name, s.shortName, s.faculty);
+  }
+  for (const sl of parsed.slots) {
+    ensureSubject(sl.subjectCode, sl.label || sl.subjectCode);
+  }
+
+  // 2. Build incoming TimetableSlot objects
+  const incomingSlots: TimetableSlot[] = parsed.slots.map((sl) => {
+    const existingExact = current.slots.find(
+      (cs) =>
+        cs.dayOfWeek === sl.dayOfWeek &&
+        cs.startSlot === sl.startSlot &&
+        cs.endSlot === sl.endSlot &&
+        cs.subjectCode.toUpperCase() === sl.subjectCode.toUpperCase() &&
+        Boolean(cs.isLab) === Boolean(sl.isLab)
+    );
+    return {
+      id: existingExact?.id || buildStableSlotId('upd', sl),
+      dayOfWeek: sl.dayOfWeek,
+      startSlot: sl.startSlot,
+      endSlot: sl.endSlot,
+      subjectCode: sl.subjectCode.toUpperCase(),
+      label: sl.label || existingExact?.label,
+      room: sl.room ?? existingExact?.room,
+      isLab: Boolean(sl.isLab),
+    };
+  });
+
+  const affectedWeekdaysSet = new Set<number>(
+    parsed.affectedWeekdays.length > 0
+      ? parsed.affectedWeekdays
+      : Array.from(new Set([...incomingSlots.map((s) => s.dayOfWeek), ...parsed.removedSlots.map((r) => r.dayOfWeek)]))
+  );
+
+  // 3. Construct the resulting full slot list (for permanent mode) and cancelled base IDs (for patch mode)
+  const cancelledBaseSlotIds: string[] = [];
+  let nextPermanentSlots: TimetableSlot[];
+
+  if (options.partialUpdate) {
+    // Start with all current slots, remove explicitly cancelled ones + overlapped ones, then insert incomingSlots
+    const removedList = parsed.removedSlots || [];
+    const kept = current.slots.filter((baseSlot) => {
+      const explicitlyCancelled = removedList.some(
+        (rm) =>
+          rm.dayOfWeek === baseSlot.dayOfWeek &&
+          slotsOverlap(baseSlot, rm) &&
+          (!rm.subjectCode || rm.subjectCode.toUpperCase() === baseSlot.subjectCode.toUpperCase())
+      );
+      if (explicitlyCancelled) {
+        cancelledBaseSlotIds.push(baseSlot.id);
+        return false;
+      }
+      const overlappedByIncoming = incomingSlots.some(
+        (inc) => inc.dayOfWeek === baseSlot.dayOfWeek && slotsOverlap(baseSlot, inc)
+      );
+      return !overlappedByIncoming;
+    });
+    nextPermanentSlots = [...kept, ...incomingSlots];
+  } else {
+    // Full weekly replacement across Mon–Fri (plus Sat if present)
+    nextPermanentSlots = [...incomingSlots];
+  }
+
+  // Sort deterministically
+  nextPermanentSlots.sort((a, b) =>
+    a.dayOfWeek !== b.dayOfWeek ? a.dayOfWeek - b.dayOfWeek : a.startSlot - b.startSlot
+  );
+
+  // 4. Compute exact human-readable Added / Changed / Removed diffs day by day
+  const added: TimetableSlotDiffItem[] = [];
+  const changed: TimetableSlotDiffItem[] = [];
+  const removed: TimetableSlotDiffItem[] = [];
+
+  const daysToCompare = [1, 2, 3, 4, 5, 6];
+  for (const day of daysToCompare) {
+    const beforeDay = current.slots.filter((s) => s.dayOfWeek === day);
+    const afterDay = nextPermanentSlots.filter((s) => s.dayOfWeek === day);
+
+    const matchedBeforeIds = new Set<string>();
+    const matchedAfterIds = new Set<string>();
+
+    // Pass 1: exact matches (unchanged)
+    for (const a of afterDay) {
+      const exact = beforeDay.find(
+        (b) => !matchedBeforeIds.has(b.id) && normalizeSlotIdentity(b) === normalizeSlotIdentity(a)
+      );
+      if (exact) {
+        matchedBeforeIds.add(exact.id);
+        matchedAfterIds.add(a.id);
+      }
+    }
+
+    // Pass 2: overlapping slots (changed subject, room, duration, or lab flag)
+    for (const a of afterDay) {
+      if (matchedAfterIds.has(a.id)) continue;
+      const overlapped = beforeDay.find(
+        (b) => !matchedBeforeIds.has(b.id) && slotsOverlap(b, a)
+      );
+      if (overlapped) {
+        matchedBeforeIds.add(overlapped.id);
+        matchedAfterIds.add(a.id);
+        changed.push({
+          kind: 'changed',
+          dayOfWeek: day,
+          startSlot: a.startSlot,
+          endSlot: a.endSlot,
+          before: overlapped,
+          after: a,
+        });
+      }
+    }
+
+    // Pass 3: remaining after slots are added
+    for (const a of afterDay) {
+      if (matchedAfterIds.has(a.id)) continue;
+      added.push({
+        kind: 'added',
+        dayOfWeek: day,
+        startSlot: a.startSlot,
+        endSlot: a.endSlot,
+        after: a,
+      });
+    }
+
+    // Pass 4: remaining before slots are removed
+    for (const b of beforeDay) {
+      if (matchedBeforeIds.has(b.id)) continue;
+      removed.push({
+        kind: 'removed',
+        dayOfWeek: day,
+        startSlot: b.startSlot,
+        endSlot: b.endSlot,
+        before: b,
+      });
+    }
+  }
+
+  return {
+    added,
+    changed,
+    removed,
+    totalChanges: added.length + changed.length + removed.length,
+    newSubjects,
+    mergedSubjects,
+    nextPermanentSlots,
+    overrideSlots: incomingSlots.map((sl) => ({
+      ...sl,
+      id: `ov-${generateId()}`,
+    })),
+    cancelledBaseSlotIds,
+    affectedWeekdays: Array.from(affectedWeekdaysSet).sort((a, b) => a - b),
+  };
+}
+
+export function applyParsedTimetableUpdate(
+  current: TimetableConfig,
+  parsed: ParsedTimetableResponse,
+  options: {
+    scope: 'permanent' | 'temporary';
+    partialUpdate: boolean;
+    startDate?: string;
+    endDate?: string;
+    title?: string;
+  }
+): { nextConfig: TimetableConfig; diff: TimetableDiffResult } {
+  const diff = computeTimetableDiff(current, parsed, { partialUpdate: options.partialUpdate });
+
+  if (options.scope === 'permanent') {
+    return {
+      diff,
+      nextConfig: {
+        ...current,
+        subjects: diff.mergedSubjects,
+        slots: diff.nextPermanentSlots,
+      },
+    };
+  }
+
+  const today = getDateKey();
+  const startDate = options.startDate || today;
+  const endDate = options.endDate && options.endDate >= startDate ? options.endDate : startDate;
+  const override: TimetableOverride = {
+    id: generateId(),
+    title: options.title?.trim() || 'Temporary Timetable Change',
+    startDate,
+    endDate,
+    mode: options.partialUpdate ? 'patch_slots' : 'replace_days',
+    slots: diff.overrideSlots,
+    cancelledBaseSlotIds: options.partialUpdate ? diff.cancelledBaseSlotIds : undefined,
+    affectedWeekdays: options.partialUpdate
+      ? diff.affectedWeekdays
+      : [1, 2, 3, 4, 5, ...(diff.overrideSlots.some((s) => s.dayOfWeek === 6) ? [6] : [])],
+    createdAt: new Date().toISOString(),
+  };
+
+  return {
+    diff,
+    nextConfig: {
+      ...current,
+      subjects: diff.mergedSubjects,
+      overrides: [...(current.overrides || []), override],
+    },
+  };
+}
+
+/**
+ * When today's timetable changes (temporary or permanent), reconciles any attendance
+ * records already logged on `todayKey` so swapped slots cleanly carry their attendance
+ * to the replacement subject (and auto-generated tasks update immediately) without
+ * ever altering historical attendance on past days.
+ */
+export function reconcileTodayAttendanceAfterTimetableChange(
+  records: AttendanceRecord[],
+  prevConfig: TimetableConfig,
+  nextConfig: TimetableConfig,
+  todayKey: string
+): AttendanceRecord[] {
+  const prevEffective = getEffectiveSlotsForDate(todayKey, prevConfig).slots;
+  const nextEffective = getEffectiveSlotsForDate(todayKey, nextConfig).slots;
+
+  const prevById = new Map(prevEffective.map((s) => [s.id, s]));
+  const nextById = new Map(nextEffective.map((s) => [s.id, s]));
+
+  let changed = false;
+  const updated: AttendanceRecord[] = [];
+
+  for (const rec of records) {
+    if (rec.date !== todayKey || rec.slotId.startsWith('manual-')) {
+      updated.push(rec);
+      continue;
+    }
+
+    // If the exact slot ID still exists on today's effective timetable, sync subjectCode if edited
+    const exactNext = nextById.get(rec.slotId);
+    if (exactNext) {
+      if (exactNext.subjectCode !== rec.subjectCode && exactNext.subjectCode !== 'MENTORING') {
+        changed = true;
+        updated.push({
+          ...rec,
+          subjectCode: exactNext.subjectCode,
+          updatedAt: new Date().toISOString(),
+        });
+      } else {
+        updated.push(rec);
+      }
+      continue;
+    }
+
+    // Otherwise check if an overlapping slot replaced this slot on today's timetable
+    const oldSlot = prevById.get(rec.slotId);
+    if (!oldSlot) {
+      updated.push(rec);
+      continue;
+    }
+
+    const replacement = nextEffective.find(
+      (ns) => ns.subjectCode !== 'MENTORING' && slotsOverlap(oldSlot, ns)
+    );
+    if (replacement) {
+      changed = true;
+      updated.push({
+        ...rec,
+        id: `${todayKey}__${replacement.id}`,
+        slotId: replacement.id,
+        subjectCode: replacement.subjectCode,
+        updatedAt: new Date().toISOString(),
+      });
+    } else {
+      // Slot was removed/cancelled for today; drop today's stale check-in for that removed slot
+      changed = true;
+    }
+  }
+
+  return changed ? updated : records;
 }

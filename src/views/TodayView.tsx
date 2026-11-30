@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertCircle,
+  ArrowLeftRight,
   BookOpen,
   CalendarDays,
   Check,
@@ -26,6 +27,7 @@ import {
   StudyTask,
   TimerMode,
   TimetableConfig,
+  TimetableSlot,
 } from '../types/study';
 import {
   allocateSessionSeconds,
@@ -59,7 +61,8 @@ import {
   formatClassSlotsSummary,
   formatSlotTimeRange,
   getDayTimetableSlots,
-  getSlotsForSubjectOnDay,
+  getEffectiveSlotsForDate,
+  getEffectiveSlotsForSubjectOnDay,
 } from '../utils/timetable';
 
 interface TodayViewProps {
@@ -95,6 +98,12 @@ interface TodayViewProps {
   onMarkAllDayAttended: (
     dateKey: string,
     slotsToMark: { slotId: string; subjectCode: string }[]
+  ) => void;
+  onQuickSwapSlotForDate: (
+    dateKey: string,
+    originalSlot: TimetableSlot,
+    newSubjectCode: string,
+    endDate: string
   ) => void;
   onUpdateClassTopic: (taskId: string, dateKey: string, topic: string) => void;
   onReviewProblem: (problemId: string, solvedSolo: boolean) => void;
@@ -133,6 +142,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
   onSkipMissedDates,
   onMarkClassAttendance,
   onMarkAllDayAttended,
+  onQuickSwapSlotForDate,
   onUpdateClassTopic,
   onReviewProblem,
   onOpenNewTask,
@@ -147,8 +157,10 @@ export const TodayView: React.FC<TodayViewProps> = ({
   const [confirmSkipTaskId, setConfirmSkipTaskId] = useState<string | null>(null);
   const [editingTopicTaskId, setEditingTopicTaskId] = useState<string | null>(null);
   const [topicDraft, setTopicDraft] = useState<string>('');
+  const [swappingSlotId, setSwappingSlotId] = useState<string | null>(null);
+  const [swapSubjectCode, setSwapSubjectCode] = useState<string>('');
+  const [swapEndDate, setSwapEndDate] = useState<string>('');
   const todayKey = getDateKey();
-  const todayWeekday = new Date().getDay();
   const [checkInDateKey, setCheckInDateKey] = useState<string>(todayKey);
 
   const todayFormatted = new Date().toLocaleDateString('en-US', {
@@ -261,21 +273,21 @@ export const TodayView: React.FC<TodayViewProps> = ({
     return scheduledTodayHabits
       .filter((t) => t.source === 'timetable')
       .sort((a, b) => {
-        const aSlots = getSlotsForSubjectOnDay(
+        const aSlots = getEffectiveSlotsForSubjectOnDay(
           a.courseCode || a.category,
-          todayWeekday,
-          timetable.slots
+          todayKey,
+          timetable
         );
-        const bSlots = getSlotsForSubjectOnDay(
+        const bSlots = getEffectiveSlotsForSubjectOnDay(
           b.courseCode || b.category,
-          todayWeekday,
-          timetable.slots
+          todayKey,
+          timetable
         );
         const aStart = aSlots[0]?.startSlot ?? 99;
         const bStart = bSlots[0]?.startSlot ?? 99;
         return aStart - bStart;
       });
-  }, [scheduledTodayHabits, todayWeekday, timetable.slots]);
+  }, [scheduledTodayHabits, todayKey, timetable]);
 
   const scheduledTodayPersonalHabits = useMemo(
     () => scheduledTodayHabits.filter((t) => t.source !== 'timetable'),
@@ -306,15 +318,16 @@ export const TodayView: React.FC<TodayViewProps> = ({
     return map;
   }, [timetable.subjects]);
 
-  const checkInWeekday = getWeekdayOfDateKey(checkInDateKey);
-  const checkInSlots = useMemo(
-    () => getDayTimetableSlots(checkInWeekday, timetable.slots),
-    [checkInWeekday, timetable.slots]
+  const checkInEffective = useMemo(
+    () => getEffectiveSlotsForDate(checkInDateKey, timetable),
+    [checkInDateKey, timetable]
   );
+  const checkInSlots = checkInEffective.slots;
+  const checkInActiveOverrides = checkInEffective.activeOverrides;
 
   const todayTimetableSlots = useMemo(
-    () => getDayTimetableSlots(todayWeekday, timetable.slots),
-    [todayWeekday, timetable.slots]
+    () => getEffectiveSlotsForDate(todayKey, timetable).slots,
+    [todayKey, timetable]
   );
 
   const mondayPreviewSlots = useMemo(
@@ -323,10 +336,9 @@ export const TodayView: React.FC<TodayViewProps> = ({
   );
 
   const yesterdayKey = getOffsetDateKey(-1);
-  const yesterdayWeekday = getWeekdayOfDateKey(yesterdayKey);
   const yesterdayHasClasses = useMemo(
-    () => getDayTimetableSlots(yesterdayWeekday, timetable.slots).length > 0,
-    [yesterdayWeekday, timetable.slots]
+    () => getEffectiveSlotsForDate(yesterdayKey, timetable).slots.length > 0,
+    [yesterdayKey, timetable]
   );
 
   const attendanceByDateAndSlot = useMemo(() => {
@@ -477,7 +489,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
     const isTimetable = task.source === 'timetable';
     const taskColor = getTaskColor(task);
     const todaySlots = isTimetable
-      ? getSlotsForSubjectOnDay(task.courseCode || task.category, todayWeekday, timetable.slots)
+      ? getEffectiveSlotsForSubjectOnDay(task.courseCode || task.category, todayKey, timetable)
       : [];
     const todaySlotSummary = isTimetable ? formatClassSlotsSummary(todaySlots) : '';
     const todayClassTopic = task.classTopics?.[todayKey] || '';
@@ -1342,6 +1354,34 @@ export const TodayView: React.FC<TodayViewProps> = ({
             </div>
           </div>
 
+          {checkInActiveOverrides.length > 0 && (
+            <div className="flex items-center justify-between gap-2 px-4 py-2.5 bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-500/30 rounded-xl text-xs text-amber-900 dark:text-amber-300">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-semibold">Temporary schedule active</span>
+                <span aria-hidden="true" className="text-amber-400 dark:text-amber-600">
+                  ·
+                </span>
+                <span>
+                  {checkInActiveOverrides
+                    .map(
+                      (ov) =>
+                        `${ov.title} (${formatReadableDate(ov.startDate)}${
+                          ov.endDate !== ov.startDate ? ` – ${formatReadableDate(ov.endDate)}` : ''
+                        })`
+                    )
+                    .join(', ')}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={onOpenTimetable}
+                className="font-medium underline hover:opacity-80 whitespace-nowrap cursor-pointer shrink-0"
+              >
+                Manage
+              </button>
+            </div>
+          )}
+
           {checkInSlots.length > 0 ? (
             <div className="bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl divide-y divide-slate-100 dark:divide-slate-800/80 overflow-hidden">
               {checkInSlots.map((slot) => {
@@ -1350,11 +1390,12 @@ export const TodayView: React.FC<TodayViewProps> = ({
                 const stats = subj ? subjectAttendanceMap.get(subj.code) : undefined;
                 const slotColor = subj?.color || '#64748B';
                 const timeRange = formatSlotTimeRange(slot.startSlot, slot.endSlot);
+                const isSwapping = swappingSlotId === slot.id;
 
                 return (
                   <div
                     key={slot.id}
-                    className={`px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors ${
+                    className={`px-5 py-3.5 space-y-3 transition-colors ${
                       status === 'attended'
                         ? 'bg-teal-50/35 dark:bg-teal-950/15'
                         : status === 'absent'
@@ -1362,6 +1403,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
                         : ''
                     }`}
                   >
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div className="flex items-start gap-3 min-w-0 flex-1">
                       <span
                         className="mt-1.5 w-2.5 h-2.5 rounded-full shrink-0"
@@ -1501,11 +1543,95 @@ export const TodayView: React.FC<TodayViewProps> = ({
                         >
                           No Class
                         </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (isSwapping) {
+                              setSwappingSlotId(null);
+                            } else {
+                              const fallbackSubj =
+                                timetable.subjects.find((s) => s.code !== subj.code)?.code ||
+                                subj.code;
+                              setSwapSubjectCode(fallbackSubj);
+                              setSwapEndDate(checkInDateKey);
+                              setSwappingSlotId(slot.id);
+                            }
+                          }}
+                          title="Temporarily swap this class slot for today or a few days"
+                          aria-label={`Swap ${subj.name} slot`}
+                          className={`p-1.5 rounded-lg border transition-colors cursor-pointer ${
+                            isSwapping
+                              ? 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-600 text-slate-900 dark:text-white'
+                              : 'bg-white dark:bg-[#0D1117] border-slate-200 dark:border-slate-700 text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                          }`}
+                        >
+                          <ArrowLeftRight className="w-3.5 h-3.5" />
+                        </button>
                       </div>
                     ) : (
                       <span className="text-xs text-slate-400 dark:text-slate-500 pl-5.5 sm:pl-0 shrink-0">
                         Advising
                       </span>
+                    )}
+                    </div>
+
+                    {/* Inline Quick Temporary Swap Panel */}
+                    {isSwapping && subj && (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          if (!swapSubjectCode) return;
+                          onQuickSwapSlotForDate(
+                            checkInDateKey,
+                            slot,
+                            swapSubjectCode,
+                            swapEndDate || checkInDateKey
+                          );
+                          setSwappingSlotId(null);
+                        }}
+                        className="pl-5.5 pt-2.5 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center gap-2 text-xs"
+                      >
+                        <span className="text-slate-500 dark:text-slate-400 font-medium">
+                          Swap slot to:
+                        </span>
+                        <select
+                          value={swapSubjectCode}
+                          onChange={(e) => setSwapSubjectCode(e.target.value)}
+                          className="bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:outline-none"
+                        >
+                          {timetable.subjects.map((s) => (
+                            <option key={s.code} value={s.code}>
+                              {s.code} — {s.shortName}
+                            </option>
+                          ))}
+                        </select>
+
+                        <label className="inline-flex items-center gap-1.5 text-slate-500 dark:text-slate-400">
+                          <span>Until</span>
+                          <input
+                            type="date"
+                            min={checkInDateKey}
+                            value={swapEndDate}
+                            onChange={(e) => setSwapEndDate(e.target.value)}
+                            className="bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-1 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:outline-none"
+                          />
+                        </label>
+
+                        <button
+                          type="submit"
+                          className="px-3 py-1.5 bg-teal-700 hover:bg-teal-600 text-white font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                        >
+                          Apply Swap
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSwappingSlotId(null)}
+                          className="px-2 py-1.5 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </form>
                     )}
                   </div>
                 );

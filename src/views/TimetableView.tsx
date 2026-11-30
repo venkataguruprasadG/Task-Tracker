@@ -1,13 +1,16 @@
 import React, { useMemo, useState } from 'react';
 import {
+  CalendarClock,
   CalendarDays,
   Check,
   ChevronDown,
   ChevronUp,
+  Eye,
   Minus,
   Plus,
   RotateCcw,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import {
@@ -15,16 +18,19 @@ import {
   StudyTask,
   SubjectTopicItem,
   TimetableConfig,
+  TimetableOverride,
   TimetableSlot,
   TimetableSubject,
 } from '../types/study';
 import {
+  ALL_TIMETABLE_DAYS,
   calculateOverallAttendance,
   calculateSubjectAttendance,
   calculateSubjectTopicProgress,
   formatSlotTimeRange,
   getDefaultPlannedTopics,
   getDefaultTimetableConfig,
+  getSlotsForWeekdayWithOverride,
   getSubjectWeekdays,
   getTimetableTaskId,
   SUBJECT_COLOR_SWATCHES,
@@ -32,13 +38,18 @@ import {
   TIMETABLE_DAYS,
   TIMETABLE_PERIODS,
 } from '../utils/timetable';
-import { formatMinutesCompact, formatReadableDate, generateId } from '../utils/storage';
+import { formatMinutesCompact, formatReadableDate, generateId, getDateKey } from '../utils/storage';
+import { TimetableUploadModal } from '../components/TimetableUploadModal';
+import { TemporaryOverrideModal } from '../components/TemporaryOverrideModal';
 
 interface TimetableViewProps {
   timetable: TimetableConfig;
   tasks: StudyTask[];
   attendanceRecords: AttendanceRecord[];
-  onUpdateTimetable: (next: TimetableConfig) => void;
+  onUpdateTimetable: (
+    next: TimetableConfig,
+    toastInfo?: { title: string; body?: string }
+  ) => void;
   onAddManualAttendance: (subjectCode: string, status: 'attended' | 'absent') => void;
   onUndoLastAttendance: (subjectCode: string) => void;
 }
@@ -73,11 +84,17 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
   onUndoLastAttendance,
 }) => {
   const todayWeekday = new Date().getDay(); // 0=Sun..6=Sat
+  const todayKey = getDateKey();
 
   const [colorPickerSubjectCode, setColorPickerSubjectCode] = useState<string | null>(null);
   const [expandedTopicsSubjectCode, setExpandedTopicsSubjectCode] = useState<string | null>(null);
   const [newTopicDraft, setNewTopicDraft] = useState('');
   const [confirmReset, setConfirmReset] = useState(false);
+
+  // Upload & temporary schedule change modals + preview state
+  const [uploadModalOpen, setUploadModalOpen] = useState(false);
+  const [tempModalOpen, setTempModalOpen] = useState(false);
+  const [previewOverrideId, setPreviewOverrideId] = useState<string | null>(null);
 
   // Slot editor modal state
   const [slotModalOpen, setSlotModalOpen] = useState(false);
@@ -175,6 +192,61 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
     }
     return count;
   }, [timetable.subjects, subjectAttendanceMap]);
+
+  const sortedOverrides = useMemo(() => {
+    return [...(timetable.overrides || [])].sort((a, b) => {
+      // Active today first, then upcoming, then ended
+      const aActive = a.startDate <= todayKey && todayKey <= a.endDate ? 0 : a.startDate > todayKey ? 1 : 2;
+      const bActive = b.startDate <= todayKey && todayKey <= b.endDate ? 0 : b.startDate > todayKey ? 1 : 2;
+      if (aActive !== bActive) return aActive - bActive;
+      return b.startDate.localeCompare(a.startDate);
+    });
+  }, [timetable.overrides, todayKey]);
+
+  const previewOverride = useMemo(
+    () => sortedOverrides.find((ov) => ov.id === previewOverrideId) || null,
+    [sortedOverrides, previewOverrideId]
+  );
+
+  const visibleGridDays = useMemo(() => {
+    const hasSaturday =
+      timetable.slots.some((s) => s.dayOfWeek === 6) ||
+      Boolean(previewOverride?.slots.some((s) => s.dayOfWeek === 6));
+    return hasSaturday ? ALL_TIMETABLE_DAYS : TIMETABLE_DAYS;
+  }, [timetable.slots, previewOverride]);
+
+  const handleSaveTemporaryOverride = (override: TimetableOverride) => {
+    const next: TimetableConfig = {
+      ...timetable,
+      overrides: [...(timetable.overrides || []), override],
+    };
+    onUpdateTimetable(next, {
+      title: `Temporary change saved · ${override.title}`,
+      body: `Active ${formatReadableDate(override.startDate)}${
+        override.endDate !== override.startDate ? ` – ${formatReadableDate(override.endDate)}` : ''
+      }. Automatically reverts afterward.`,
+    });
+    setPreviewOverrideId(override.id);
+  };
+
+  const handleDeleteOverride = (overrideId: string) => {
+    const target = sortedOverrides.find((o) => o.id === overrideId);
+    if (previewOverrideId === overrideId) {
+      setPreviewOverrideId(null);
+    }
+    onUpdateTimetable(
+      {
+        ...timetable,
+        overrides: (timetable.overrides || []).filter((o) => o.id !== overrideId),
+      },
+      target
+        ? {
+            title: `Removed temporary change · ${target.title}`,
+            body: 'Schedule reverted to your permanent timetable.',
+          }
+        : undefined
+    );
+  };
 
   const openNewSlotModal = (dayOfWeek: number = 1, startSlot: number = 2) => {
     setEditingSlotId(null);
@@ -355,11 +427,29 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
         <div className="flex items-center gap-2 flex-wrap shrink-0">
           <button
             type="button"
+            onClick={() => setUploadModalOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-2 bg-teal-700 hover:bg-teal-600 dark:bg-teal-600 dark:hover:bg-teal-500 text-white text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            <span>Upload Timetable</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setTempModalOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-2 bg-white dark:bg-[#141923] hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <CalendarClock className="w-3.5 h-3.5" />
+            <span>Temp Change</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => openNewSlotModal(todayWeekday >= 1 && todayWeekday <= 5 ? todayWeekday : 1, 2)}
-            className="inline-flex items-center gap-1.5 px-3 py-2 bg-white dark:bg-[#141923] hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 px-3 py-2 bg-white dark:bg-[#141923] hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
             <Plus className="w-3.5 h-3.5" />
-            <span>Add Class Slot</span>
+            <span>Add Slot</span>
           </button>
 
           <button
@@ -372,7 +462,7 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
               setNewSubColor(nextColor);
               setSubjectModalOpen(true);
             }}
-            className="inline-flex items-center gap-1.5 px-3 py-2 bg-teal-700 hover:bg-teal-600 dark:bg-teal-600 dark:hover:bg-teal-500 text-white text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 px-3 py-2 bg-white dark:bg-[#141923] hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>Add Subject</span>
@@ -459,17 +549,133 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
         </div>
       </section>
 
+      {/* Temporary Timetable Overrides Panel (shown when any temporary changes exist) */}
+      {sortedOverrides.length > 0 && (
+        <section className="space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <CalendarClock className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                Temporary Schedule Changes
+              </h2>
+              <span className="text-xs font-mono tabular-nums text-amber-700 dark:text-amber-400 font-medium">
+                {sortedOverrides.length}
+              </span>
+            </div>
+            <span className="text-xs text-slate-500 dark:text-slate-400">
+              Automatically applied on Today during these dates, then reverts to permanent schedule
+            </span>
+          </div>
+
+          <div className="bg-white dark:bg-[#141923] border border-amber-200 dark:border-amber-500/30 rounded-2xl divide-y divide-amber-100 dark:divide-slate-800/80 overflow-hidden">
+            {sortedOverrides.map((ov) => {
+              const isActiveNow = ov.startDate <= todayKey && todayKey <= ov.endDate;
+              const isEnded = ov.endDate < todayKey;
+              const isPreviewing = previewOverrideId === ov.id;
+              const cancelledCount = ov.cancelledBaseSlotIds?.length || 0;
+
+              return (
+                <div
+                  key={ov.id}
+                  className={`px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                    isPreviewing ? 'bg-amber-50/50 dark:bg-amber-950/20' : ''
+                  }`}
+                >
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                        {ov.title}
+                      </span>
+                      <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                        ·
+                      </span>
+                      <span
+                        className={`text-xs font-medium ${
+                          isActiveNow
+                            ? 'text-teal-700 dark:text-teal-400'
+                            : isEnded
+                            ? 'text-slate-400 dark:text-slate-500'
+                            : 'text-amber-700 dark:text-amber-400'
+                        }`}
+                      >
+                        {isActiveNow ? 'Active Today' : isEnded ? 'Completed' : 'Upcoming'}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 flex-wrap font-mono tabular-nums">
+                      <span>
+                        {formatReadableDate(ov.startDate)}
+                        {ov.endDate !== ov.startDate
+                          ? ` – ${formatReadableDate(ov.endDate)}`
+                          : ' (1 day)'}
+                      </span>
+                      <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                        ·
+                      </span>
+                      <span className="font-sans">
+                        {ov.mode === 'replace_days'
+                          ? `Replaces ${ov.slots.length} ${ov.slots.length === 1 ? 'slot' : 'slots'}`
+                          : `${ov.slots.length} ${ov.slots.length === 1 ? 'slot swap' : 'slot swaps'}${
+                              cancelledCount > 0 ? `, ${cancelledCount} cancelled` : ''
+                            }`}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setPreviewOverrideId(isPreviewing ? null : ov.id)}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
+                        isPreviewing
+                          ? 'bg-amber-600 border-amber-600 text-white'
+                          : 'bg-white dark:bg-[#0D1117] border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-amber-300'
+                      }`}
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                      <span>{isPreviewing ? 'Previewing' : 'Preview on Grid'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteOverride(ov.id)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-500 hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                      title="Remove temporary change and revert to permanent schedule"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Remove</span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* Weekly Timetable Grid */}
       <section className="space-y-3">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <CalendarDays className="w-4 h-4 text-teal-600 dark:text-teal-400 shrink-0" />
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              Weekly Class Schedule
+              {previewOverride
+                ? `Previewing: ${previewOverride.title}`
+                : 'Weekly Class Schedule (Permanent)'}
             </h2>
+            {previewOverride && (
+              <button
+                type="button"
+                onClick={() => setPreviewOverrideId(null)}
+                className="text-xs font-medium text-teal-700 dark:text-teal-400 hover:underline cursor-pointer"
+              >
+                Back to Permanent Grid
+              </button>
+            )}
           </div>
           <span className="text-xs text-slate-500 dark:text-slate-400">
-            Click any class cell to edit, or an empty slot to add a class
+            {previewOverride
+              ? 'Highlighted cells show temporary changes for those dates'
+              : 'Click any class cell to edit permanently, or an empty slot to add a class'}
           </span>
         </div>
 
@@ -507,9 +713,13 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
               </thead>
 
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                {TIMETABLE_DAYS.map((day) => {
+                {visibleGridDays.map((day) => {
                   const isToday = day.dayOfWeek === todayWeekday;
-                  const daySlots = timetable.slots.filter((s) => s.dayOfWeek === day.dayOfWeek);
+                  const { slots: daySlots, overriddenSlotIds } = getSlotsForWeekdayWithOverride(
+                    day.dayOfWeek,
+                    timetable,
+                    previewOverride
+                  );
 
                   // Build cells while skipping slots covered by a previous colSpan
                   const cells: React.ReactNode[] = [];
@@ -540,6 +750,7 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
                       skipUntilSlot = matched.endSlot;
                       const subj = subjectByCode.get(matched.subjectCode);
                       const cellColor = subj?.color || '#64748B';
+                      const isTempCell = overriddenSlotIds.has(matched.id);
 
                       cells.push(
                         <td
@@ -549,16 +760,29 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
                         >
                           <button
                             type="button"
-                            onClick={() => openEditSlotModal(matched)}
-                            className="w-full h-full min-h-[70px] rounded-xl p-2.5 text-left transition-opacity hover:opacity-90 cursor-pointer flex flex-col justify-between gap-1"
+                            onClick={() => {
+                              if (!previewOverride) openEditSlotModal(matched);
+                            }}
+                            className={`w-full h-full min-h-[70px] rounded-xl p-2.5 text-left transition-opacity flex flex-col justify-between gap-1 ${
+                              previewOverride ? 'cursor-default' : 'hover:opacity-90 cursor-pointer'
+                            }`}
                             style={{
                               backgroundColor: `${cellColor}14`,
-                              border: `1px solid ${cellColor}42`,
+                              border: isTempCell
+                                ? `1.5px dashed ${cellColor}`
+                                : `1px solid ${cellColor}42`,
                             }}
-                            title={`Edit ${subj?.name || matched.label || matched.subjectCode} (${formatSlotTimeRange(
-                              matched.startSlot,
-                              matched.endSlot
-                            )})`}
+                            title={
+                              previewOverride
+                                ? `${subj?.name || matched.label || matched.subjectCode} (${formatSlotTimeRange(
+                                    matched.startSlot,
+                                    matched.endSlot
+                                  )})${isTempCell ? ' · Temporary change' : ''}`
+                                : `Edit ${subj?.name || matched.label || matched.subjectCode} (${formatSlotTimeRange(
+                                    matched.startSlot,
+                                    matched.endSlot
+                                  )})`
+                            }
                           >
                             <div className="space-y-0.5">
                               <div className="flex items-center gap-1.5 min-w-0">
@@ -1562,6 +1786,22 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* Upload Timetable (Image / PDF / Excel / CSV / Text) Modal */}
+      <TimetableUploadModal
+        open={uploadModalOpen}
+        timetable={timetable}
+        onClose={() => setUploadModalOpen(false)}
+        onApply={(nextConfig, toastInfo) => onUpdateTimetable(nextConfig, toastInfo)}
+      />
+
+      {/* Quick Temporary Schedule Change Modal */}
+      <TemporaryOverrideModal
+        open={tempModalOpen}
+        timetable={timetable}
+        onClose={() => setTempModalOpen(false)}
+        onSaveOverride={handleSaveTemporaryOverride}
+      />
     </div>
   );
 };

@@ -13,6 +13,8 @@ import {
   StudyTask,
   TimerMode,
   TimetableConfig,
+  TimetableOverride,
+  TimetableSlot,
   ViewTab,
 } from './types/study';
 import {
@@ -60,6 +62,7 @@ import {
   calculateSubjectAttendance,
   loadAttendanceRecords,
   loadTimetableConfig,
+  reconcileTodayAttendanceAfterTimetableChange,
   saveAttendanceRecords,
   saveTimetableConfig,
   syncTimetableTasks,
@@ -932,9 +935,98 @@ export default function App() {
     }
   };
 
-  const handleUpdateTimetable = (next: TimetableConfig) => {
+  const handleUpdateTimetable = (
+    next: TimetableConfig,
+    toastInfo?: { title: string; body?: string }
+  ) => {
+    const todayKey = getDateKey();
+    const reconciledAttendance = reconcileTodayAttendanceAfterTimetableChange(
+      attendanceRecords,
+      timetable,
+      next,
+      todayKey
+    );
     setTimetable(next);
-    setTasks((prev) => syncTimetableTasks(prev, next, attendanceRecords, getDateKey()));
+    if (reconciledAttendance !== attendanceRecords) {
+      setAttendanceRecords(reconciledAttendance);
+    }
+    setTasks((prev) => syncTimetableTasks(prev, next, reconciledAttendance, todayKey));
+    if (toastInfo) {
+      showToast(toastInfo.title, toastInfo.body);
+    }
+  };
+
+  const handleQuickSwapSlotForDate = (
+    dateKey: string,
+    originalSlot: TimetableSlot,
+    newSubjectCode: string,
+    endDate: string
+  ) => {
+    const todayKey = getDateKey();
+    const validEnd = endDate >= dateKey ? endDate : dateKey;
+    const replacementSubject = timetable.subjects.find((s) => s.code === newSubjectCode);
+    if (!replacementSubject) return;
+
+    const newSlotId = `ov-${generateId()}`;
+    const override: TimetableOverride = {
+      id: generateId(),
+      title:
+        validEnd === dateKey
+          ? `${replacementSubject.shortName} swap (${formatReadableDate(dateKey)})`
+          : `${replacementSubject.shortName} swap (${formatReadableDate(dateKey)} – ${formatReadableDate(validEnd)})`,
+      startDate: dateKey,
+      endDate: validEnd,
+      mode: 'patch_slots',
+      slots: [
+        {
+          id: newSlotId,
+          dayOfWeek: originalSlot.dayOfWeek,
+          startSlot: originalSlot.startSlot,
+          endSlot: originalSlot.endSlot,
+          subjectCode: newSubjectCode,
+          room: originalSlot.room,
+          isLab: originalSlot.isLab,
+        },
+      ],
+      affectedWeekdays: [originalSlot.dayOfWeek],
+      createdAt: new Date().toISOString(),
+    };
+
+    const nextConfig: TimetableConfig = {
+      ...timetable,
+      overrides: [...(timetable.overrides || []), override],
+    };
+
+    // If this slot was already marked Attended/Missed/No Class on dateKey, migrate it cleanly to the new subject
+    let attendanceChanged = false;
+    const nextRecords = attendanceRecords.map((rec) => {
+      if (rec.date === dateKey && rec.slotId === originalSlot.id) {
+        attendanceChanged = true;
+        return {
+          ...rec,
+          id: `${dateKey}__${newSlotId}`,
+          slotId: newSlotId,
+          subjectCode: newSubjectCode,
+          updatedAt: new Date().toISOString(),
+        };
+      }
+      return rec;
+    });
+
+    setTimetable(nextConfig);
+    if (attendanceChanged) {
+      setAttendanceRecords(nextRecords);
+    }
+    setTasks((prev) =>
+      syncTimetableTasks(prev, nextConfig, attendanceChanged ? nextRecords : attendanceRecords, todayKey)
+    );
+
+    showToast(
+      `Swapped to ${replacementSubject.shortName}`,
+      validEnd === dateKey
+        ? `Active for ${formatReadableDate(dateKey)} only — auto-task & attendance updated.`
+        : `Active ${formatReadableDate(dateKey)} – ${formatReadableDate(validEnd)}, then reverts automatically.`
+    );
   };
 
   const handleMarkClassAttendance = (
@@ -1238,6 +1330,7 @@ export default function App() {
             onSkipMissedDates={handleSkipMissedDates}
             onMarkClassAttendance={handleMarkClassAttendance}
             onMarkAllDayAttended={handleMarkAllDayAttended}
+            onQuickSwapSlotForDate={handleQuickSwapSlotForDate}
             onUpdateClassTopic={handleUpdateClassTopic}
             onReviewProblem={handleReviewProblem}
             onOpenNewTask={() => {
