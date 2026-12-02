@@ -55,6 +55,7 @@ import { LeetCodeLogModal } from './components/LeetCodeLogModal';
 import { ReminderSettingsModal } from './components/ReminderSettingsModal';
 import { MiniTimerBar } from './components/MiniTimerBar';
 import { TodayView } from './views/TodayView';
+import { CalendarView } from './views/CalendarView';
 import { TimetableView } from './views/TimetableView';
 import { RevisionsView } from './views/RevisionsView';
 import { AnalyticsView } from './views/AnalyticsView';
@@ -91,6 +92,7 @@ export default function App() {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [timerMode, setTimerMode] = useState<TimerMode>('stopwatch');
   const [activeTab, setActiveTab] = useState<ViewTab>('today');
+  const [calendarSelectedDate, setCalendarSelectedDate] = useState<string>(() => getDateKey());
   const [theme, setTheme] = useState<'light' | 'dark'>(() => loadTheme());
 
   const [selectedTaskId, setSelectedTaskId] = useState<string>(() => {
@@ -1194,9 +1196,10 @@ export default function App() {
     }
   };
 
-  const handleMarkAllDayAttended = (
+  const handleMarkAllDayStatus = (
     dateKey: string,
-    slotsToMark: { slotId: string; subjectCode: string }[]
+    slotsToMark: { slotId: string; subjectCode: string }[],
+    status: AttendanceStatus
   ) => {
     if (slotsToMark.length === 0) return;
     const todayKey = getDateKey();
@@ -1211,7 +1214,7 @@ export default function App() {
       date: dateKey,
       slotId: s.slotId,
       subjectCode: s.subjectCode,
-      status: 'attended',
+      status,
       updatedAt: nowIso,
     }));
 
@@ -1220,11 +1223,53 @@ export default function App() {
     setAttendanceRecords(nextRecords);
     setTasks((prev) => syncTimetableTasks(prev, timetable, effective, todayKey));
 
-    showToast(
-      `Marked ${slotsToMark.length} ${slotsToMark.length === 1 ? 'class' : 'classes'} attended`,
-      dateKey === todayKey
-        ? 'Topic & notes tasks (30m) generated and attendance updated.'
-        : 'Attendance updated and class tasks added to Due From Previous Days.'
+    const noun = slotsToMark.length === 1 ? 'class' : 'classes';
+    if (status === 'attended') {
+      showToast(
+        `Marked ${slotsToMark.length} ${noun} attended`,
+        dateKey === todayKey
+          ? 'Topic & notes tasks (30m) generated and attendance updated.'
+          : 'Attendance updated and class tasks added to Due From Previous Days.'
+      );
+    } else if (status === 'absent') {
+      showToast(
+        `Marked ${slotsToMark.length} ${noun} missed`,
+        dateKey === todayKey
+          ? 'Attendance updated and Collect notes & catch up tasks created.'
+          : 'Attendance updated and Collect notes & catch up tasks added to Due From Previous Days.'
+      );
+    } else {
+      showToast(
+        `Marked ${slotsToMark.length} ${noun} cancelled`,
+        'Excluded from attendance and Revise previous topics tasks created.'
+      );
+    }
+  };
+
+  const handleOpenCalendarOnDate = (dateKey: string) => {
+    setCalendarSelectedDate(dateKey);
+    setActiveTab('calendar');
+  };
+
+  const handleFocusTaskFromCalendar = (taskId: string, dateKey: string) => {
+    setSelectedRevisionProblemId(null);
+    setSelectedTaskId(taskId);
+    setSelectedForDate(dateKey);
+    setActiveTab('today');
+    handleStartTimer(taskId, dateKey);
+  };
+
+  const handleUpdateSemesterStartDate = (startDate: string) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate)) return;
+    handleUpdateTimetable(
+      {
+        ...timetable,
+        semesterStartDate: startDate,
+      },
+      {
+        title: `Semester start updated · ${formatReadableDate(startDate)}`,
+        body: 'Total scheduled classes and unmarked attendance counts recalculated.',
+      }
     );
   };
 
@@ -1462,7 +1507,7 @@ export default function App() {
             onTogglePauseTask={handleTogglePauseTask}
             onSkipMissedDates={handleSkipMissedDates}
             onMarkClassAttendance={handleMarkClassAttendance}
-            onMarkAllDayAttended={handleMarkAllDayAttended}
+            onMarkAllDayStatus={handleMarkAllDayStatus}
             onQuickSwapSlotForDate={handleQuickSwapSlotForDate}
             onSaveCancellationRange={handleSaveCancellationRange}
             onDeleteCancellationRange={handleDeleteCancellationRange}
@@ -1483,8 +1528,34 @@ export default function App() {
               setManualLogOpen(true);
             }}
             onOpenTimetable={() => setActiveTab('timetable')}
+            onOpenCalendarOnDate={handleOpenCalendarOnDate}
             onEnterMiniMode={handleEnterMiniMode}
             isElectron={isElectron}
+          />
+        )}
+
+        {activeTab === 'calendar' && (
+          <CalendarView
+            tasks={tasks}
+            sessions={sessions}
+            leetcodeProblems={leetcodeProblems}
+            timetable={timetable}
+            attendanceRecords={effectiveAttendanceRecords}
+            selectedDate={calendarSelectedDate}
+            onSelectDate={setCalendarSelectedDate}
+            onMarkClassAttendance={handleMarkClassAttendance}
+            onMarkAllDayStatus={handleMarkAllDayStatus}
+            onToggleCompleteDate={handleToggleCompleteDate}
+            onFocusTaskOnDate={handleFocusTaskFromCalendar}
+            onSelectRevisionProblem={handleSelectRevisionProblem}
+            onOpenManualLog={(taskId, forDate) => {
+              setManualLogTaskId(taskId);
+              setManualLogForDate(forDate);
+              setManualLogOpen(true);
+            }}
+            onUpdateClassTopic={handleUpdateClassTopic}
+            onUpdateSemesterStartDate={handleUpdateSemesterStartDate}
+            onOpenTimetable={() => setActiveTab('timetable')}
           />
         )}
 
@@ -1498,6 +1569,7 @@ export default function App() {
             onUndoLastAttendance={handleUndoLastSubjectAttendance}
             onSaveCancellationRange={handleSaveCancellationRange}
             onDeleteCancellationRange={handleDeleteCancellationRange}
+            onOpenCalendarOnDate={handleOpenCalendarOnDate}
           />
         )}
 

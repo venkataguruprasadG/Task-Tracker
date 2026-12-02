@@ -37,6 +37,7 @@ import {
   calculateTaskStreak,
   formatDueFromLabel,
   formatMinutesCompact,
+  formatMonthDay,
   formatReadableDate,
   formatScheduleLabel,
   formatSecondsHuman,
@@ -60,11 +61,13 @@ import {
 import { CancellationRangeModal } from '../components/CancellationRangeModal';
 import {
   calculateOverallAttendance,
+  calculateSemesterScheduledStats,
   calculateSubjectAttendance,
   formatClassSlotsSummary,
   formatSlotTimeRange,
   getActiveCancellationRangesForDate,
   getDayTimetableSlots,
+  getDefaultSemesterStartDate,
   getEffectiveSlotsForDate,
   getEffectiveSlotsForSubjectOnDay,
   getMatchingCancellationRange,
@@ -100,9 +103,10 @@ interface TodayViewProps {
     subjectCode: string,
     status: AttendanceStatus | null
   ) => void;
-  onMarkAllDayAttended: (
+  onMarkAllDayStatus: (
     dateKey: string,
-    slotsToMark: { slotId: string; subjectCode: string }[]
+    slotsToMark: { slotId: string; subjectCode: string }[],
+    status: AttendanceStatus
   ) => void;
   onQuickSwapSlotForDate: (
     dateKey: string,
@@ -119,6 +123,7 @@ interface TodayViewProps {
   onDeleteTask: (taskId: string) => void;
   onOpenManualLog: (taskId: string, forDate?: string) => void;
   onOpenTimetable: () => void;
+  onOpenCalendarOnDate: (dateKey: string) => void;
   onEnterMiniMode: () => void;
   isElectron: boolean;
 }
@@ -148,7 +153,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
   onTogglePauseTask,
   onSkipMissedDates,
   onMarkClassAttendance,
-  onMarkAllDayAttended,
+  onMarkAllDayStatus,
   onQuickSwapSlotForDate,
   onSaveCancellationRange,
   onDeleteCancellationRange,
@@ -159,6 +164,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
   onDeleteTask,
   onOpenManualLog,
   onOpenTimetable,
+  onOpenCalendarOnDate,
   onEnterMiniMode,
   isElectron,
 }) => {
@@ -388,6 +394,18 @@ export const TodayView: React.FC<TodayViewProps> = ({
     }
     return map;
   }, [timetable.subjects, attendanceRecords]);
+
+  const semesterStartDate = timetable.semesterStartDate || getDefaultSemesterStartDate(todayKey);
+
+  const semesterStats = useMemo(
+    () => calculateSemesterScheduledStats(timetable, attendanceRecords, todayKey),
+    [timetable, attendanceRecords, todayKey]
+  );
+
+  const pastUnmarkedDates = useMemo(
+    () => semesterStats.unmarkedDates.filter((d) => d < todayKey),
+    [semesterStats.unmarkedDates, todayKey]
+  );
 
   const unmarkedTrackableCheckInSlots = useMemo(() => {
     return checkInSlots.filter(
@@ -1447,20 +1465,20 @@ export const TodayView: React.FC<TodayViewProps> = ({
               )}
             </div>
 
-            <div className="flex items-center gap-2.5 flex-wrap">
-              {yesterdayHasClasses && (
-                <div className="inline-flex items-center p-0.5 bg-slate-100 dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-lg text-xs">
-                  <button
-                    type="button"
-                    onClick={() => setCheckInDateKey(todayKey)}
-                    className={`px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer whitespace-nowrap ${
-                      checkInDateKey === todayKey
-                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
-                        : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
-                    }`}
-                  >
-                    Today
-                  </button>
+            <div className="flex items-center gap-2 flex-wrap">
+              <div className="inline-flex items-center p-0.5 bg-slate-100 dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-lg text-xs">
+                <button
+                  type="button"
+                  onClick={() => setCheckInDateKey(todayKey)}
+                  className={`px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                    checkInDateKey === todayKey
+                      ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                  }`}
+                >
+                  Today
+                </button>
+                {yesterdayHasClasses && (
                   <button
                     type="button"
                     onClick={() => setCheckInDateKey(yesterdayKey)}
@@ -1472,26 +1490,59 @@ export const TodayView: React.FC<TodayViewProps> = ({
                   >
                     Yesterday
                   </button>
-                </div>
-              )}
+                )}
+                <input
+                  type="date"
+                  min={semesterStartDate}
+                  max={todayKey}
+                  value={checkInDateKey}
+                  onChange={(e) => {
+                    if (e.target.value) setCheckInDateKey(e.target.value);
+                  }}
+                  aria-label="Pick check-in date"
+                  title={`Jump to any date since ${formatMonthDay(semesterStartDate)}`}
+                  className="bg-transparent px-2 py-0.5 text-xs font-mono tabular-nums text-slate-700 dark:text-slate-200 focus:outline-none cursor-pointer"
+                />
+              </div>
 
               {unmarkedTrackableCheckInSlots.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    onMarkAllDayAttended(
-                      checkInDateKey,
-                      unmarkedTrackableCheckInSlots.map((s) => ({
-                        slotId: s.id,
-                        subjectCode: s.subjectCode,
-                      }))
-                    )
-                  }
-                  className="inline-flex items-center gap-1 px-2.5 py-1 bg-teal-50 hover:bg-teal-100 dark:bg-teal-500/15 dark:hover:bg-teal-500/25 text-teal-800 dark:text-teal-300 border border-teal-200 dark:border-teal-500/35 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  <Check className="w-3.5 h-3.5" />
-                  <span>Attended All</span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onMarkAllDayStatus(
+                        checkInDateKey,
+                        unmarkedTrackableCheckInSlots.map((s) => ({
+                          slotId: s.id,
+                          subjectCode: s.subjectCode,
+                        })),
+                        'attended'
+                      )
+                    }
+                    className="inline-flex items-center gap-1 px-2.5 py-1 bg-teal-50 hover:bg-teal-100 dark:bg-teal-500/15 dark:hover:bg-teal-500/25 text-teal-800 dark:text-teal-300 border border-teal-200 dark:border-teal-500/35 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    <span>Attended All</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onMarkAllDayStatus(
+                        checkInDateKey,
+                        unmarkedTrackableCheckInSlots.map((s) => ({
+                          slotId: s.id,
+                          subjectCode: s.subjectCode,
+                        })),
+                        'absent'
+                      )
+                    }
+                    className="inline-flex items-center gap-1 px-2.5 py-1 bg-amber-50 hover:bg-amber-100 dark:bg-amber-500/15 dark:hover:bg-amber-500/25 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-500/35 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                    title="Mark all unmarked classes on this day as Missed (creates catch-up tasks)"
+                  >
+                    <span>Missed All</span>
+                  </button>
+                </>
               )}
 
               <button
@@ -1510,13 +1561,60 @@ export const TodayView: React.FC<TodayViewProps> = ({
 
               <button
                 type="button"
-                onClick={onOpenTimetable}
+                onClick={() => onOpenCalendarOnDate(checkInDateKey)}
                 className="text-xs font-medium text-teal-700 dark:text-teal-400 hover:underline cursor-pointer whitespace-nowrap"
+              >
+                Calendar
+              </button>
+
+              <button
+                type="button"
+                onClick={onOpenTimetable}
+                className="text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 hover:underline cursor-pointer whitespace-nowrap"
               >
                 Full Timetable
               </button>
             </div>
           </div>
+
+          {pastUnmarkedDates.length > 0 && (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-4 py-2.5 bg-amber-50/75 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-500/30 rounded-xl text-xs text-amber-900 dark:text-amber-200">
+              <div className="flex items-center gap-2 flex-wrap">
+                <AlertCircle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                <span>
+                  Unmarked past classes since{' '}
+                  <span className="font-medium">{formatMonthDay(semesterStartDate)}</span> (
+                  <span className="font-mono tabular-nums font-semibold">
+                    {semesterStats.markedCount}/{semesterStats.totalScheduled}
+                  </span>{' '}
+                  marked)
+                </span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                {pastUnmarkedDates.slice(0, 2).map((d) => (
+                  <button
+                    key={d}
+                    type="button"
+                    onClick={() => setCheckInDateKey(d)}
+                    className={`px-2 py-0.5 rounded font-medium cursor-pointer whitespace-nowrap ${
+                      checkInDateKey === d
+                        ? 'bg-amber-600 text-white'
+                        : 'bg-white dark:bg-[#141923] border border-amber-300 dark:border-amber-500/40 text-amber-800 dark:text-amber-300 hover:bg-amber-100/70'
+                    }`}
+                  >
+                    Mark {formatReadableDate(d)}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => onOpenCalendarOnDate(pastUnmarkedDates[0])}
+                  className="font-medium underline hover:opacity-80 whitespace-nowrap cursor-pointer"
+                >
+                  Open Calendar
+                </button>
+              </div>
+            </div>
+          )}
 
           {checkInActiveOverrides.length > 0 && (
             <div className="flex items-center justify-between gap-2 px-4 py-2.5 bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-500/30 rounded-xl text-xs text-amber-900 dark:text-amber-300">
@@ -1925,7 +2023,9 @@ export const TodayView: React.FC<TodayViewProps> = ({
             <div className="bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl px-5 py-4 space-y-2">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                  No college classes scheduled today. Attendance check-in unlocks automatically Monday–Friday.
+                  {checkInDateKey === todayKey
+                    ? 'No college classes scheduled today. Attendance check-in unlocks automatically Monday–Friday.'
+                    : `No college classes scheduled on ${formatReadableDate(checkInDateKey)}.`}
                 </span>
                 <button
                   type="button"

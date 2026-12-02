@@ -4,7 +4,7 @@ export type CustomRepeatMode = 'interval' | 'weekdays';
 
 export type TimerMode = 'stopwatch' | 'target';
 
-export type ViewTab = 'today' | 'timetable' | 'revisions' | 'analytics' | 'history';
+export type ViewTab = 'today' | 'calendar' | 'timetable' | 'revisions' | 'analytics' | 'history';
 
 export type LeetCodeDifficulty = 'Easy' | 'Medium' | 'Hard';
 
@@ -104,6 +104,7 @@ export interface ClassCancellationRange {
 export interface TimetableConfig {
   semesterLabel: string;
   advisor: string;
+  semesterStartDate?: string; // YYYY-MM-DD when semester classes begin (e.g. Nov 30)
   subjects: TimetableSubject[];
   slots: TimetableSlot[];
   overrides?: TimetableOverride[];

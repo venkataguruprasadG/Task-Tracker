@@ -79,6 +79,13 @@ export function getDefaultPlannedTopics(courseCode: string): number {
   return DEFAULT_PLANNED_TOPICS_BY_CODE[courseCode.toUpperCase()] ?? 24;
 }
 
+export function getDefaultSemesterStartDate(todayKey: string = getDateKey()): string {
+  const year = Number(todayKey.slice(0, 4)) || new Date().getFullYear();
+  const nov30 = `${year}-11-30`;
+  if (nov30 <= todayKey) return nov30;
+  return `${year - 1}-11-30`;
+}
+
 export function getDefaultTimetableConfig(): TimetableConfig {
   const subjects: TimetableSubject[] = [
     {
@@ -353,6 +360,7 @@ export function getDefaultTimetableConfig(): TimetableConfig {
   return {
     semesterLabel: 'Semester II · M.Tech CSE (Section A)',
     advisor: 'Dr. Raghesh Krishnan K',
+    semesterStartDate: getDefaultSemesterStartDate(),
     subjects,
     slots,
     overrides: [],
@@ -372,9 +380,14 @@ export function loadTimetableConfig(): TimetableConfig {
     if (!Array.isArray(parsed.subjects) || !Array.isArray(parsed.slots)) {
       return getDefaultTimetableConfig();
     }
+    const validStartDate =
+      typeof parsed.semesterStartDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.semesterStartDate)
+        ? parsed.semesterStartDate
+        : getDefaultSemesterStartDate();
     return {
       semesterLabel: parsed.semesterLabel || 'Semester II · M.Tech CSE (Section A)',
       advisor: parsed.advisor || 'Dr. Raghesh Krishnan K',
+      semesterStartDate: validStartDate,
       subjects: parsed.subjects.map((subj) => ({
         ...subj,
         plannedTopics:
@@ -744,13 +757,17 @@ export function getEffectiveAttendanceRecords(
   const manualKeySet = new Set(manualRecords.map((r) => `${r.date}__${r.slotId}`));
   const derivedByKey = new Map<string, AttendanceRecord>();
 
+  const semesterStart = config.semesterStartDate;
+
   for (const range of ranges) {
     if (!range.startDate || !range.endDate || range.startDate > upToDateKey) continue;
+    const clampedStart =
+      semesterStart && range.startDate < semesterStart ? semesterStart : range.startDate;
     const clampedEnd = range.endDate < upToDateKey ? range.endDate : upToDateKey;
-    if (clampedEnd < range.startDate) continue;
+    if (clampedEnd < clampedStart) continue;
 
     for (let offset = 0; offset < MAX_CANCELLATION_RANGE_DAYS; offset += 1) {
-      const d = addDaysToDateKey(range.startDate, offset);
+      const d = addDaysToDateKey(clampedStart, offset);
       if (d > clampedEnd) break;
       const { slots } = getEffectiveSlotsForDate(d, config);
 
@@ -783,6 +800,91 @@ export function getEffectiveAttendanceRecords(
 
   if (derivedByKey.size === 0) return manualRecords;
   return [...manualRecords, ...Array.from(derivedByKey.values())];
+}
+
+export interface SemesterScheduledStats {
+  startDate: string;
+  totalScheduled: number;
+  markedCount: number;
+  unmarkedCount: number;
+  unmarkedDates: string[]; // Sorted oldest -> newest (YYYY-MM-DD)
+  bySubject: Record<string, { scheduled: number; marked: number; unmarked: number }>;
+}
+
+const MAX_SEMESTER_SCAN_DAYS = 240;
+
+/**
+ * Counts every scheduled class from `config.semesterStartDate` up through `upToDateKey`
+ * (respecting temporary timetable overrides) and identifies which slots/days still have
+ * unmarked attendance so students can easily mark past classes Attended, Missed, or Cancelled.
+ */
+export function calculateSemesterScheduledStats(
+  config: TimetableConfig,
+  effectiveRecords: AttendanceRecord[],
+  upToDateKey: string = getDateKey()
+): SemesterScheduledStats {
+  const startDate = config.semesterStartDate || getDefaultSemesterStartDate(upToDateKey);
+  const bySubject: Record<string, { scheduled: number; marked: number; unmarked: number }> = {};
+  for (const s of config.subjects) {
+    bySubject[s.code] = { scheduled: 0, marked: 0, unmarked: 0 };
+  }
+
+  if (startDate > upToDateKey) {
+    return {
+      startDate,
+      totalScheduled: 0,
+      markedCount: 0,
+      unmarkedCount: 0,
+      unmarkedDates: [],
+      bySubject,
+    };
+  }
+
+  const subjectCodeSet = new Set(config.subjects.map((s) => s.code));
+  const markedKeySet = new Set(effectiveRecords.map((r) => `${r.date}__${r.slotId}`));
+
+  let totalScheduled = 0;
+  let markedCount = 0;
+  let unmarkedCount = 0;
+  const unmarkedDates: string[] = [];
+
+  for (let offset = 0; offset < MAX_SEMESTER_SCAN_DAYS; offset += 1) {
+    const d = addDaysToDateKey(startDate, offset);
+    if (d > upToDateKey) break;
+
+    const { slots } = getEffectiveSlotsForDate(d, config);
+    let dayHasUnmarked = false;
+
+    for (const slot of slots) {
+      if (!subjectCodeSet.has(slot.subjectCode)) continue;
+      totalScheduled += 1;
+      const bucket = bySubject[slot.subjectCode] || { scheduled: 0, marked: 0, unmarked: 0 };
+      bucket.scheduled += 1;
+
+      if (markedKeySet.has(`${d}__${slot.id}`)) {
+        markedCount += 1;
+        bucket.marked += 1;
+      } else {
+        unmarkedCount += 1;
+        bucket.unmarked += 1;
+        dayHasUnmarked = true;
+      }
+      bySubject[slot.subjectCode] = bucket;
+    }
+
+    if (dayHasUnmarked) {
+      unmarkedDates.push(d);
+    }
+  }
+
+  return {
+    startDate,
+    totalScheduled,
+    markedCount,
+    unmarkedCount,
+    unmarkedDates,
+    bySubject,
+  };
 }
 
 /**

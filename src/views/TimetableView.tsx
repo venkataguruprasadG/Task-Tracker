@@ -29,11 +29,13 @@ import {
 import {
   ALL_TIMETABLE_DAYS,
   calculateOverallAttendance,
+  calculateSemesterScheduledStats,
   calculateSubjectAttendance,
   calculateSubjectTopicProgress,
   countAffectedClassesInRange,
   formatSlotTimeRange,
   getDefaultPlannedTopics,
+  getDefaultSemesterStartDate,
   getDefaultTimetableConfig,
   getSlotsForWeekdayWithOverride,
   getSubjectWeekdays,
@@ -43,7 +45,13 @@ import {
   TIMETABLE_DAYS,
   TIMETABLE_PERIODS,
 } from '../utils/timetable';
-import { formatMinutesCompact, formatReadableDate, generateId, getDateKey } from '../utils/storage';
+import {
+  formatMinutesCompact,
+  formatMonthDay,
+  formatReadableDate,
+  generateId,
+  getDateKey,
+} from '../utils/storage';
 import { TimetableUploadModal } from '../components/TimetableUploadModal';
 import { TemporaryOverrideModal } from '../components/TemporaryOverrideModal';
 import { CancellationRangeModal } from '../components/CancellationRangeModal';
@@ -60,6 +68,7 @@ interface TimetableViewProps {
   onUndoLastAttendance: (subjectCode: string) => void;
   onSaveCancellationRange: (range: ClassCancellationRange) => void;
   onDeleteCancellationRange: (rangeId: string) => void;
+  onOpenCalendarOnDate: (dateKey: string) => void;
 }
 
 const WEEKDAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -92,9 +101,11 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
   onUndoLastAttendance,
   onSaveCancellationRange,
   onDeleteCancellationRange,
+  onOpenCalendarOnDate,
 }) => {
   const todayWeekday = new Date().getDay(); // 0=Sun..6=Sat
   const todayKey = getDateKey();
+  const semesterStartDate = timetable.semesterStartDate || getDefaultSemesterStartDate(todayKey);
 
   const [colorPickerSubjectCode, setColorPickerSubjectCode] = useState<string | null>(null);
   const [expandedTopicsSubjectCode, setExpandedTopicsSubjectCode] = useState<string | null>(null);
@@ -165,6 +176,11 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
   const overallAttendance = useMemo(
     () => calculateOverallAttendance(attendanceRecords),
     [attendanceRecords]
+  );
+
+  const semesterStats = useMemo(
+    () => calculateSemesterScheduledStats(timetable, attendanceRecords, todayKey),
+    [timetable, attendanceRecords, todayKey]
   );
 
   const subjectAttendanceMap = useMemo(() => {
@@ -442,6 +458,33 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
               ·
             </span>
             <span>Advisor: {timetable.advisor}</span>
+            <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+              ·
+            </span>
+            <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300">
+              <span className="text-slate-500 dark:text-slate-400">Starts</span>
+              <input
+                type="date"
+                value={semesterStartDate}
+                max={todayKey}
+                onChange={(e) => {
+                  const nextDate = e.target.value;
+                  if (!nextDate) return;
+                  onUpdateTimetable(
+                    {
+                      ...timetable,
+                      semesterStartDate: nextDate,
+                    },
+                    {
+                      title: `Semester start updated · ${formatReadableDate(nextDate)}`,
+                      body: 'Total scheduled classes and unmarked attendance counts recalculated.',
+                    }
+                  );
+                }}
+                aria-label="Semester start date"
+                className="bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-700 rounded-md px-1.5 py-0.5 text-xs font-mono tabular-nums font-medium text-slate-800 dark:text-slate-200 focus:outline-none cursor-pointer"
+              />
+            </label>
           </div>
         </div>
 
@@ -538,7 +581,19 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
           <div className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
             {overallAttendance.absent} missed
             {overallAttendance.cancelled > 0 ? ` · ${overallAttendance.cancelled} cancelled` : ''}
+            {semesterStats.totalScheduled > 0
+              ? ` · ${semesterStats.totalScheduled} scheduled since ${formatMonthDay(semesterStartDate)}`
+              : ''}
           </div>
+          {semesterStats.unmarkedCount > 0 && semesterStats.unmarkedDates.length > 0 && (
+            <button
+              type="button"
+              onClick={() => onOpenCalendarOnDate(semesterStats.unmarkedDates[0])}
+              className="text-xs font-medium text-amber-700 dark:text-amber-400 hover:underline cursor-pointer text-left"
+            >
+              {semesterStats.unmarkedCount} unmarked · Review in Calendar →
+            </button>
+          )}
         </div>
 
         <div className="p-5 space-y-1 border-t lg:border-t-0 lg:border-l border-slate-200 dark:border-slate-800">
@@ -1215,6 +1270,32 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
                               No attendance logged yet
                             </span>
                           )}
+
+                          {(() => {
+                            const subjSched = semesterStats.bySubject[subj.code];
+                            if (!subjSched || subjSched.scheduled === 0) return null;
+                            return (
+                              <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                                · {subjSched.scheduled} scheduled
+                                {subjSched.unmarked > 0 && (
+                                  <>
+                                    {' · '}
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onOpenCalendarOnDate(
+                                          semesterStats.unmarkedDates[0] || semesterStartDate
+                                        )
+                                      }
+                                      className="text-amber-700 dark:text-amber-400 font-medium hover:underline cursor-pointer"
+                                    >
+                                      {subjSched.unmarked} unmarked
+                                    </button>
+                                  </>
+                                )}
+                              </span>
+                            );
+                          })()}
 
                           <div className="inline-flex items-center gap-1 text-[11px]">
                             <button
