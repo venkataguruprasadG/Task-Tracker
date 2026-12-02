@@ -28,12 +28,12 @@ export interface StudyTask {
   archived?: boolean;
   source?: 'manual' | 'timetable'; // 'timetable' when auto-generated from Sem II timetable
   courseCode?: string; // e.g. '26CS632' for timetable subjects
-  classTopics?: Record<string, string>; // YYYY-MM-DD -> topic taught in class (or topics revised) on that day
-  scheduledDates?: string[]; // Explicit YYYY-MM-DD dates generated when user marks a class Attended or Cancelled
-  dateModes?: Record<string, TimetableTaskDateMode>; // YYYY-MM-DD -> 'learn' (attended) or 'revise' (class cancelled)
+  classTopics?: Record<string, string>; // YYYY-MM-DD -> topic taught in class (or notes/topics revised) on that day
+  scheduledDates?: string[]; // Explicit YYYY-MM-DD dates generated when user marks a class Attended, Missed, or Cancelled
+  dateModes?: Record<string, TimetableTaskDateMode>; // YYYY-MM-DD -> 'learn' (attended), 'catchup' (missed), or 'revise' (cancelled)
 }
 
-export type TimetableTaskDateMode = 'learn' | 'revise';
+export type TimetableTaskDateMode = 'learn' | 'revise' | 'catchup';
 
 export type AttendanceStatus = 'attended' | 'absent' | 'cancelled';
 

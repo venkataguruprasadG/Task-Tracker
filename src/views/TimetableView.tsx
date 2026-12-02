@@ -1048,8 +1048,8 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
               Subjects, Attendance &amp; Topic Progress
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              {autoEnabledCount} of {timetable.subjects.length} subjects auto-generate topic tasks
-              when attended (or revise previous topics if cancelled). Click any topic ring to plan syllabus topics.
+              {autoEnabledCount} of {timetable.subjects.length} subjects auto-generate tasks
+              (Attended: learn topic · Missed: collect notes · Cancelled: revise). Click any ring to plan syllabus topics.
             </p>
           </div>
 
@@ -1229,7 +1229,7 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
                               type="button"
                               onClick={() => onAddManualAttendance(subj.code, 'absent')}
                               className="px-2 py-0.5 rounded bg-slate-100 hover:bg-amber-50 dark:bg-slate-800 dark:hover:bg-amber-500/15 text-slate-600 hover:text-amber-800 dark:text-slate-300 dark:hover:text-amber-300 font-medium transition-colors cursor-pointer whitespace-nowrap"
-                              title="Log a missed class"
+                              title="Log a missed class (updates attendance & creates Collect notes & catch up task)"
                             >
                               + Missed
                             </button>

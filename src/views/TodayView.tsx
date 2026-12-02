@@ -514,7 +514,9 @@ export const TodayView: React.FC<TodayViewProps> = ({
     const missedCountForThis = missedDaysCountByTask.get(task.id) || 0;
     const isLc = isLeetCodeTask(task);
     const isTimetable = task.source === 'timetable';
-    const isReviseToday = isTimetable && task.dateModes?.[todayKey] === 'revise';
+    const todayDateMode = isTimetable ? task.dateModes?.[todayKey] || 'learn' : null;
+    const isReviseToday = todayDateMode === 'revise';
+    const isCatchupToday = todayDateMode === 'catchup';
     const taskColor = getTaskColor(task);
     const todaySlots = isTimetable
       ? getEffectiveSlotsForSubjectOnDay(task.courseCode || task.category, todayKey, timetable)
@@ -627,7 +629,11 @@ export const TodayView: React.FC<TodayViewProps> = ({
               <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 mt-0.5 flex-wrap">
                 {isTimetable ? (
                   <>
-                    {isReviseToday ? (
+                    {isCatchupToday ? (
+                      <span className="font-medium text-amber-700 dark:text-amber-400">
+                        Collect notes &amp; catch up · Missed class
+                      </span>
+                    ) : isReviseToday ? (
                       <span className="font-medium text-indigo-700 dark:text-indigo-400">
                         Revise previous topics · Class cancelled
                       </span>
@@ -721,7 +727,9 @@ export const TodayView: React.FC<TodayViewProps> = ({
                         value={topicDraft}
                         onChange={(e) => setTopicDraft(e.target.value)}
                         placeholder={
-                          isReviseToday
+                          isCatchupToday
+                            ? 'What topics were taught in the missed class? (notes to collect)'
+                            : isReviseToday
                             ? 'Which previous topics did you revise?'
                             : "What topic was taught in today's class?"
                         }
@@ -750,13 +758,19 @@ export const TodayView: React.FC<TodayViewProps> = ({
                       }}
                       className="text-xs text-slate-700 dark:text-slate-300 hover:text-teal-700 dark:hover:text-teal-400 transition-colors cursor-pointer text-left"
                       title={
-                        isReviseToday
+                        isCatchupToday
+                          ? 'Click to edit missed class topics / notes to collect'
+                          : isReviseToday
                           ? 'Click to edit revised topics'
                           : "Click to edit today's class topic"
                       }
                     >
                       <span className="text-slate-400 dark:text-slate-500">
-                        {isReviseToday ? 'Revised: ' : "Today's topic: "}
+                        {isCatchupToday
+                          ? 'Missed class topics: '
+                          : isReviseToday
+                          ? 'Revised: '
+                          : "Today's topic: "}
                       </span>
                       <span className="font-medium">{todayClassTopic}</span>
                     </button>
@@ -769,7 +783,9 @@ export const TodayView: React.FC<TodayViewProps> = ({
                       }}
                       className="text-[11px] text-slate-400 dark:text-slate-500 hover:text-teal-700 dark:hover:text-teal-400 transition-colors cursor-pointer"
                     >
-                      {isReviseToday
+                      {isCatchupToday
+                        ? '+ Note topics taught & notes to collect'
+                        : isReviseToday
                         ? '+ Note topics revised today'
                         : "+ Note topic taught in today's class"}
                     </button>
@@ -1232,25 +1248,49 @@ export const TodayView: React.FC<TodayViewProps> = ({
                           <span className="text-slate-500 dark:text-slate-400">{task.category}</span>
                           {task.source === 'timetable' &&
                             (() => {
+                              const catchupCount = missedDates.filter(
+                                (d) => task.dateModes?.[d] === 'catchup'
+                              ).length;
                               const reviseCount = missedDates.filter(
                                 (d) => task.dateModes?.[d] === 'revise'
                               ).length;
-                              if (reviseCount === 0) return null;
+                              if (catchupCount === 0 && reviseCount === 0) return null;
                               return (
                                 <>
-                                  <span
-                                    aria-hidden="true"
-                                    className="text-slate-300 dark:text-slate-600"
-                                  >
-                                    ·
-                                  </span>
-                                  <span className="font-medium text-indigo-700 dark:text-indigo-400">
-                                    {reviseCount === missedDates.length
-                                      ? 'Revise previous topics (class cancelled)'
-                                      : `Includes ${reviseCount} cancelled-class ${
-                                          reviseCount === 1 ? 'revision' : 'revisions'
-                                        }`}
-                                  </span>
+                                  {catchupCount > 0 && (
+                                    <>
+                                      <span
+                                        aria-hidden="true"
+                                        className="text-slate-300 dark:text-slate-600"
+                                      >
+                                        ·
+                                      </span>
+                                      <span className="font-medium text-amber-700 dark:text-amber-400">
+                                        {catchupCount === missedDates.length
+                                          ? 'Collect notes & catch up (missed class)'
+                                          : `Includes ${catchupCount} missed-class ${
+                                              catchupCount === 1 ? 'catch-up' : 'catch-ups'
+                                            }`}
+                                      </span>
+                                    </>
+                                  )}
+                                  {reviseCount > 0 && (
+                                    <>
+                                      <span
+                                        aria-hidden="true"
+                                        className="text-slate-300 dark:text-slate-600"
+                                      >
+                                        ·
+                                      </span>
+                                      <span className="font-medium text-indigo-700 dark:text-indigo-400">
+                                        {reviseCount === missedDates.length
+                                          ? 'Revise previous topics (class cancelled)'
+                                          : `Includes ${reviseCount} cancelled-class ${
+                                              reviseCount === 1 ? 'revision' : 'revisions'
+                                            }`}
+                                      </span>
+                                    </>
+                                  )}
                                 </>
                               );
                             })()}
@@ -1658,7 +1698,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
                                 </span>
                               ) : (
                                 <span>
-                                  Mark Attended for new topic or Cancelled to revise previous topics
+                                  Mark Attended, Missed (collect notes), or Cancelled (revise)
                                 </span>
                               )}
                             </>
@@ -1701,6 +1741,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
                             )
                           }
                           aria-pressed={status === 'absent'}
+                          title="Class missed — updates attendance & creates a Collect notes & catch up task"
                           className={`px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
                             status === 'absent'
                               ? 'bg-amber-600 dark:bg-amber-600 border-amber-600 text-white'
@@ -1945,7 +1986,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
                 )}
               </div>
               <span className="text-xs text-slate-500 dark:text-slate-400">
-                Learn attended topics or revise previous topics if cancelled (30m default)
+                Attended: learn · Missed: collect notes · Cancelled: revise (30m default)
               </span>
             </div>
 
@@ -1955,8 +1996,9 @@ export const TodayView: React.FC<TodayViewProps> = ({
               </div>
             ) : (
               <div className="bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl px-5 py-4 text-xs text-slate-500 dark:text-slate-400">
-                Select <span className="font-medium text-slate-700 dark:text-slate-300">Attended</span> on a class above to create a 30m topic &amp; notes task, or{' '}
-                <span className="font-medium text-indigo-700 dark:text-indigo-400">Cancelled</span> to create a Revise previous topics task.
+                Select <span className="font-medium text-slate-700 dark:text-slate-300">Attended</span> to learn today&apos;s topic,{' '}
+                <span className="font-medium text-amber-700 dark:text-amber-400">Missed</span> to collect notes &amp; catch up, or{' '}
+                <span className="font-medium text-indigo-700 dark:text-indigo-400">Cancelled</span> to revise previous topics.
               </div>
             )}
           </section>

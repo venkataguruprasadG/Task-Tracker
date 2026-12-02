@@ -495,20 +495,26 @@ export default function App() {
     if (allocations.length === 0) return;
 
     const nowIso = new Date().toISOString();
-    const createdSessions: StudySession[] = allocations.map((alloc) => ({
-      id: generateId(),
-      taskId: task.id,
-      taskTitle:
-        task.source === 'timetable' && task.dateModes?.[alloc.forDate] === 'revise'
+    const createdSessions: StudySession[] = allocations.map((alloc) => {
+      const dateMode = task.source === 'timetable' ? task.dateModes?.[alloc.forDate] : undefined;
+      const resolvedTitle =
+        dateMode === 'revise'
           ? `${task.title} · Revise Previous Topics`
-          : task.title,
-      category: task.category,
-      date: studyDateKey,
-      forDate: alloc.forDate !== studyDateKey ? alloc.forDate : undefined,
-      durationSeconds: alloc.seconds,
-      note: note || undefined,
-      loggedAt: nowIso,
-    }));
+          : dateMode === 'catchup'
+          ? `${task.title} · Collect Notes & Catch Up`
+          : task.title;
+      return {
+        id: generateId(),
+        taskId: task.id,
+        taskTitle: resolvedTitle,
+        category: task.category,
+        date: studyDateKey,
+        forDate: alloc.forDate !== studyDateKey ? alloc.forDate : undefined,
+        durationSeconds: alloc.seconds,
+        note: note || undefined,
+        loggedAt: nowIso,
+      };
+    });
 
     setSessions((prev) => [...createdSessions, ...prev]);
 
@@ -1158,10 +1164,25 @@ export default function App() {
         `Attended · ${subject.shortName}${pctText ? ` · ${pctText}` : ''}`,
         taskNote
       );
-    } else if (status === 'absent' && !stats.isSafe && stats.percentage !== null) {
+    } else if (status === 'absent') {
+      const pctText =
+        stats.percentage !== null ? `${stats.percentage}% (${stats.attended}/${stats.conducted})` : '';
+      const parts: string[] = [];
+      if (!stats.isSafe && stats.percentage !== null) {
+        parts.push(
+          `Attend next ${stats.neededFor75} ${stats.neededFor75 === 1 ? 'class' : 'classes'} for 75%`
+        );
+      }
+      if (subject.autoCreateTasks) {
+        parts.push(
+          dateKey === todayKey
+            ? `Task ready: Collect notes & catch up (${subject.defaultTargetMinutes}m)`
+            : `Collect notes & catch up added to Due From Previous Days (${subject.defaultTargetMinutes}m)`
+        );
+      }
       showToast(
-        `${subject.shortName} attendance ${stats.percentage}%`,
-        `Attend next ${stats.neededFor75} ${stats.neededFor75 === 1 ? 'class' : 'classes'} to reach 75%`
+        `Missed · ${subject.shortName}${pctText ? ` · ${pctText}` : ''}`,
+        parts.join(' · ') || 'Attendance updated'
       );
     } else if (status === 'cancelled') {
       const taskNote = subject.autoCreateTasks
@@ -1222,16 +1243,19 @@ export default function App() {
     setAttendanceRecords(nextRecords);
     setTasks((prev) => syncTimetableTasks(prev, timetable, effective, todayKey));
 
-    if (status === 'cancelled') {
-      const subject = timetable.subjects.find((s) => s.code === subjectCode);
-      if (subject) {
-        showToast(
-          `Cancelled · ${subject.shortName}`,
-          subject.autoCreateTasks
-            ? `Excluded from attendance · Task ready: Revise previous topics (${subject.defaultTargetMinutes}m)`
-            : 'Excluded from attendance'
-        );
-      }
+    const subject = timetable.subjects.find((s) => s.code === subjectCode);
+    if (subject && status === 'cancelled') {
+      showToast(
+        `Cancelled · ${subject.shortName}`,
+        subject.autoCreateTasks
+          ? `Excluded from attendance · Task ready: Revise previous topics (${subject.defaultTargetMinutes}m)`
+          : 'Excluded from attendance'
+      );
+    } else if (subject && status === 'absent' && subject.autoCreateTasks) {
+      showToast(
+        `Missed · ${subject.shortName}`,
+        `Task ready: Collect notes & catch up (${subject.defaultTargetMinutes}m)`
+      );
     }
   };
 

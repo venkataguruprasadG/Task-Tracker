@@ -857,9 +857,10 @@ export function formatClassSlotsSummary(slotsForDay: TimetableSlot[]): string {
  * - Preserves all manual tasks (NxtWave, LeetCode, C++, DSA, custom tasks).
  * - Creates or updates one StudyTask per timetable subject with its unique color and default target (30m).
  * - Populates `scheduledDates` and `dateModes`:
- *   - 'attended' -> 'learn' ("Learn today's topic & make notes")
+ *   - 'attended'  -> 'learn' ("Learn today's topic & make notes")
+ *   - 'absent'    -> 'catchup' ("Collect notes & catch up on missed class")
  *   - 'cancelled' -> 'revise' ("Revise previous topics")
- *   If a subject has both an attended slot and a cancelled slot on the same date, 'learn' takes priority.
+ *   Priority on the same subject/date if multiple slots have different statuses: catchup > learn > revise.
  */
 export function syncTimetableTasks(
   existingTasks: StudyTask[],
@@ -872,20 +873,26 @@ export function syncTimetableTasks(
     taskMap.set(t.id, t);
   }
 
-  // Group scheduled dates and modes ('learn' | 'revise') by subjectCode
+  const modePriority: Record<TimetableTaskDateMode, number> = {
+    revise: 1,
+    learn: 2,
+    catchup: 3,
+  };
+
+  // Group scheduled dates and modes ('learn' | 'catchup' | 'revise') by subjectCode
   const dateModeBySubject = new Map<string, Map<string, TimetableTaskDateMode>>();
   for (const rec of attendanceRecords) {
-    if (rec.status !== 'attended' && rec.status !== 'cancelled') continue;
+    if (rec.status !== 'attended' && rec.status !== 'absent' && rec.status !== 'cancelled') continue;
     if (rec.status === 'cancelled' && rec.skipAutoTask) continue;
     let map = dateModeBySubject.get(rec.subjectCode);
     if (!map) {
       map = new Map<string, TimetableTaskDateMode>();
       dateModeBySubject.set(rec.subjectCode, map);
     }
-    const incomingMode: TimetableTaskDateMode = rec.status === 'attended' ? 'learn' : 'revise';
+    const incomingMode: TimetableTaskDateMode =
+      rec.status === 'absent' ? 'catchup' : rec.status === 'attended' ? 'learn' : 'revise';
     const currentMode = map.get(rec.date);
-    // 'learn' takes priority over 'revise' if both occurred for the same subject on the same date
-    if (!currentMode || incomingMode === 'learn') {
+    if (!currentMode || modePriority[incomingMode] > modePriority[currentMode]) {
       map.set(rec.date, incomingMode);
     }
   }
