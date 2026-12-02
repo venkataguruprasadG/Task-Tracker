@@ -4,6 +4,7 @@ import {
   ActiveTimerState,
   AttendanceRecord,
   AttendanceStatus,
+  ClassCancellationRange,
   CustomRepeatMode,
   LeetCodeDifficulty,
   LeetCodeProblem,
@@ -60,6 +61,8 @@ import { AnalyticsView } from './views/AnalyticsView';
 import { HistoryView } from './views/HistoryView';
 import {
   calculateSubjectAttendance,
+  countAffectedClassesInRange,
+  getEffectiveAttendanceRecords,
   loadAttendanceRecords,
   loadTimetableConfig,
   reconcileTodayAttendanceAfterTimetableChange,
@@ -73,9 +76,13 @@ export default function App() {
   const [attendanceRecords, setAttendanceRecords] = useState<AttendanceRecord[]>(() =>
     loadAttendanceRecords()
   );
-  const [tasks, setTasks] = useState<StudyTask[]>(() =>
-    syncTimetableTasks(loadTasks(), loadTimetableConfig(), loadAttendanceRecords(), getDateKey())
-  );
+  const [tasks, setTasks] = useState<StudyTask[]>(() => {
+    const initialTimetable = loadTimetableConfig();
+    const initialAttendance = loadAttendanceRecords();
+    const todayKey = getDateKey();
+    const effective = getEffectiveAttendanceRecords(initialAttendance, initialTimetable, todayKey);
+    return syncTimetableTasks(loadTasks(), initialTimetable, effective, todayKey);
+  });
   const [sessions, setSessions] = useState<StudySession[]>(() => loadSessions());
   const [leetcodeProblems, setLeetcodeProblems] = useState<LeetCodeProblem[]>(() =>
     loadLeetCodeProblems()
@@ -204,6 +211,12 @@ export default function App() {
   const activeRevisionProblem = useMemo(
     () => leetcodeProblems.find((p) => p.id === selectedRevisionProblemId) || null,
     [leetcodeProblems, selectedRevisionProblemId]
+  );
+
+  const currentTodayKey = getDateKey();
+  const effectiveAttendanceRecords = useMemo(
+    () => getEffectiveAttendanceRecords(attendanceRecords, timetable, currentTodayKey),
+    [attendanceRecords, timetable, currentTodayKey]
   );
 
   const dueRevisionsCount = useMemo(() => {
@@ -485,7 +498,10 @@ export default function App() {
     const createdSessions: StudySession[] = allocations.map((alloc) => ({
       id: generateId(),
       taskId: task.id,
-      taskTitle: task.title,
+      taskTitle:
+        task.source === 'timetable' && task.dateModes?.[alloc.forDate] === 'revise'
+          ? `${task.title} · Revise Previous Topics`
+          : task.title,
       category: task.category,
       date: studyDateKey,
       forDate: alloc.forDate !== studyDateKey ? alloc.forDate : undefined,
@@ -946,13 +962,75 @@ export default function App() {
       next,
       todayKey
     );
+    const effective = getEffectiveAttendanceRecords(reconciledAttendance, next, todayKey);
     setTimetable(next);
     if (reconciledAttendance !== attendanceRecords) {
       setAttendanceRecords(reconciledAttendance);
     }
-    setTasks((prev) => syncTimetableTasks(prev, next, reconciledAttendance, todayKey));
+    setTasks((prev) => syncTimetableTasks(prev, next, effective, todayKey));
     if (toastInfo) {
       showToast(toastInfo.title, toastInfo.body);
+    }
+  };
+
+  const handleSaveCancellationRange = (range: ClassCancellationRange) => {
+    const todayKey = getDateKey();
+    const existing = timetable.cancellationRanges || [];
+    const isEditing = existing.some((r) => r.id === range.id);
+    const nextRanges = isEditing
+      ? existing.map((r) => (r.id === range.id ? range : r))
+      : [...existing, range];
+
+    const nextConfig: TimetableConfig = {
+      ...timetable,
+      cancellationRanges: nextRanges,
+    };
+
+    const effective = getEffectiveAttendanceRecords(attendanceRecords, nextConfig, todayKey);
+    setTimetable(nextConfig);
+    setTasks((prev) => syncTimetableTasks(prev, nextConfig, effective, todayKey));
+
+    const subj = timetable.subjects.find((s) => s.code === range.subjectCode);
+    const label = range.subjectCode === 'ALL' ? 'All Classes' : subj?.shortName || range.subjectCode;
+    const impact = countAffectedClassesInRange(range, nextConfig);
+    const dateRangeText =
+      range.startDate === range.endDate
+        ? formatReadableDate(range.startDate)
+        : `${formatReadableDate(range.startDate)} – ${formatReadableDate(range.endDate)}`;
+    const countPart =
+      impact.totalSlots > 0
+        ? ` (${impact.totalSlots} ${impact.totalSlots === 1 ? 'class' : 'classes'})`
+        : '';
+
+    showToast(
+      `${isEditing ? 'Updated' : 'Saved'} cancelled range · ${label}`,
+      `${dateRangeText}${countPart}${
+        range.autoCreateRevisionTask
+          ? ' · Auto-creates Revise previous topics tasks'
+          : ' · Excluded from attendance'
+      }`
+    );
+  };
+
+  const handleDeleteCancellationRange = (rangeId: string) => {
+    const todayKey = getDateKey();
+    const target = (timetable.cancellationRanges || []).find((r) => r.id === rangeId);
+    const nextConfig: TimetableConfig = {
+      ...timetable,
+      cancellationRanges: (timetable.cancellationRanges || []).filter((r) => r.id !== rangeId),
+    };
+    const effective = getEffectiveAttendanceRecords(attendanceRecords, nextConfig, todayKey);
+    setTimetable(nextConfig);
+    setTasks((prev) => syncTimetableTasks(prev, nextConfig, effective, todayKey));
+
+    if (target) {
+      const subj = timetable.subjects.find((s) => s.code === target.subjectCode);
+      const label =
+        target.subjectCode === 'ALL' ? 'All Classes' : subj?.shortName || target.subjectCode;
+      showToast(
+        `Removed cancelled range · ${label}`,
+        'Schedule, attendance, and auto-tasks updated.'
+      );
     }
   };
 
@@ -997,7 +1075,7 @@ export default function App() {
       overrides: [...(timetable.overrides || []), override],
     };
 
-    // If this slot was already marked Attended/Missed/No Class on dateKey, migrate it cleanly to the new subject
+    // If this slot was already marked Attended/Missed/Cancelled on dateKey, migrate it cleanly to the new subject
     let attendanceChanged = false;
     const nextRecords = attendanceRecords.map((rec) => {
       if (rec.date === dateKey && rec.slotId === originalSlot.id) {
@@ -1013,13 +1091,17 @@ export default function App() {
       return rec;
     });
 
+    const effective = getEffectiveAttendanceRecords(
+      attendanceChanged ? nextRecords : attendanceRecords,
+      nextConfig,
+      todayKey
+    );
+
     setTimetable(nextConfig);
     if (attendanceChanged) {
       setAttendanceRecords(nextRecords);
     }
-    setTasks((prev) =>
-      syncTimetableTasks(prev, nextConfig, attendanceChanged ? nextRecords : attendanceRecords, todayKey)
-    );
+    setTasks((prev) => syncTimetableTasks(prev, nextConfig, effective, todayKey));
 
     showToast(
       `Swapped to ${replacementSubject.shortName}`,
@@ -1056,13 +1138,14 @@ export default function App() {
             },
           ];
 
+    const effective = getEffectiveAttendanceRecords(nextRecords, timetable, todayKey);
     setAttendanceRecords(nextRecords);
-    setTasks((prev) => syncTimetableTasks(prev, timetable, nextRecords, todayKey));
+    setTasks((prev) => syncTimetableTasks(prev, timetable, effective, todayKey));
 
     const subject = timetable.subjects.find((s) => s.code === subjectCode);
     if (!subject) return;
 
-    const stats = calculateSubjectAttendance(subjectCode, nextRecords);
+    const stats = calculateSubjectAttendance(subjectCode, effective);
     if (status === 'attended') {
       const pctText =
         stats.percentage !== null ? `${stats.percentage}% (${stats.attended}/${stats.conducted})` : '';
@@ -1080,6 +1163,13 @@ export default function App() {
         `${subject.shortName} attendance ${stats.percentage}%`,
         `Attend next ${stats.neededFor75} ${stats.neededFor75 === 1 ? 'class' : 'classes'} to reach 75%`
       );
+    } else if (status === 'cancelled') {
+      const taskNote = subject.autoCreateTasks
+        ? dateKey === todayKey
+          ? `Excluded from attendance · Task ready: Revise previous topics (${subject.defaultTargetMinutes}m)`
+          : `Excluded from attendance · Revise previous topics added to Due From Previous Days (${subject.defaultTargetMinutes}m)`
+        : `Excluded from attendance (${stats.cancelled} cancelled total)`;
+      showToast(`Cancelled · ${subject.shortName}`, taskNote);
     }
   };
 
@@ -1105,8 +1195,9 @@ export default function App() {
     }));
 
     const nextRecords = [...kept, ...added];
+    const effective = getEffectiveAttendanceRecords(nextRecords, timetable, todayKey);
     setAttendanceRecords(nextRecords);
-    setTasks((prev) => syncTimetableTasks(prev, timetable, nextRecords, todayKey));
+    setTasks((prev) => syncTimetableTasks(prev, timetable, effective, todayKey));
 
     showToast(
       `Marked ${slotsToMark.length} ${slotsToMark.length === 1 ? 'class' : 'classes'} attended`,
@@ -1116,7 +1207,7 @@ export default function App() {
     );
   };
 
-  const handleAddManualAttendance = (subjectCode: string, status: 'attended' | 'absent') => {
+  const handleAddManualAttendance = (subjectCode: string, status: AttendanceStatus) => {
     const todayKey = getDateKey();
     const record: AttendanceRecord = {
       id: generateId(),
@@ -1127,8 +1218,21 @@ export default function App() {
       updatedAt: new Date().toISOString(),
     };
     const nextRecords = [...attendanceRecords, record];
+    const effective = getEffectiveAttendanceRecords(nextRecords, timetable, todayKey);
     setAttendanceRecords(nextRecords);
-    setTasks((prev) => syncTimetableTasks(prev, timetable, nextRecords, todayKey));
+    setTasks((prev) => syncTimetableTasks(prev, timetable, effective, todayKey));
+
+    if (status === 'cancelled') {
+      const subject = timetable.subjects.find((s) => s.code === subjectCode);
+      if (subject) {
+        showToast(
+          `Cancelled · ${subject.shortName}`,
+          subject.autoCreateTasks
+            ? `Excluded from attendance · Task ready: Revise previous topics (${subject.defaultTargetMinutes}m)`
+            : 'Excluded from attendance'
+        );
+      }
+    }
   };
 
   const handleUndoLastSubjectAttendance = (subjectCode: string) => {
@@ -1142,8 +1246,9 @@ export default function App() {
     }
     if (lastIdx === -1) return;
     const nextRecords = attendanceRecords.filter((_, idx) => idx !== lastIdx);
+    const effective = getEffectiveAttendanceRecords(nextRecords, timetable, todayKey);
     setAttendanceRecords(nextRecords);
-    setTasks((prev) => syncTimetableTasks(prev, timetable, nextRecords, todayKey));
+    setTasks((prev) => syncTimetableTasks(prev, timetable, effective, todayKey));
   };
 
   const handleUpdateClassTopic = (taskId: string, dateKey: string, topic: string) => {
@@ -1210,11 +1315,15 @@ export default function App() {
         const importedAttendance: AttendanceRecord[] = Array.isArray(parsed.attendanceRecords)
           ? parsed.attendanceRecords
           : attendanceRecords;
+        const todayKey = getDateKey();
+        const effective = getEffectiveAttendanceRecords(
+          importedAttendance,
+          importedTimetable,
+          todayKey
+        );
         setTimetable(importedTimetable);
         setAttendanceRecords(importedAttendance);
-        setTasks(
-          syncTimetableTasks(parsed.tasks, importedTimetable, importedAttendance, getDateKey())
-        );
+        setTasks(syncTimetableTasks(parsed.tasks, importedTimetable, effective, todayKey));
         setSessions(parsed.sessions);
         if (Array.isArray(parsed.leetcodeProblems)) {
           setLeetcodeProblems(parsed.leetcodeProblems);
@@ -1309,7 +1418,7 @@ export default function App() {
             sessions={sessions}
             leetcodeProblems={leetcodeProblems}
             timetable={timetable}
-            attendanceRecords={attendanceRecords}
+            attendanceRecords={effectiveAttendanceRecords}
             selectedTaskId={selectedTaskId}
             selectedForDate={selectedForDate}
             activeRevisionProblem={activeRevisionProblem}
@@ -1331,6 +1440,8 @@ export default function App() {
             onMarkClassAttendance={handleMarkClassAttendance}
             onMarkAllDayAttended={handleMarkAllDayAttended}
             onQuickSwapSlotForDate={handleQuickSwapSlotForDate}
+            onSaveCancellationRange={handleSaveCancellationRange}
+            onDeleteCancellationRange={handleDeleteCancellationRange}
             onUpdateClassTopic={handleUpdateClassTopic}
             onReviewProblem={handleReviewProblem}
             onOpenNewTask={() => {
@@ -1357,10 +1468,12 @@ export default function App() {
           <TimetableView
             timetable={timetable}
             tasks={tasks}
-            attendanceRecords={attendanceRecords}
+            attendanceRecords={effectiveAttendanceRecords}
             onUpdateTimetable={handleUpdateTimetable}
             onAddManualAttendance={handleAddManualAttendance}
             onUndoLastAttendance={handleUndoLastSubjectAttendance}
+            onSaveCancellationRange={handleSaveCancellationRange}
+            onDeleteCancellationRange={handleDeleteCancellationRange}
           />
         )}
 

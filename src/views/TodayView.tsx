@@ -4,6 +4,7 @@ import {
   ArrowLeftRight,
   BookOpen,
   CalendarDays,
+  CalendarOff,
   Check,
   CheckCircle2,
   Circle,
@@ -22,6 +23,7 @@ import {
   ActiveTimerState,
   AttendanceRecord,
   AttendanceStatus,
+  ClassCancellationRange,
   LeetCodeProblem,
   StudySession,
   StudyTask,
@@ -55,14 +57,17 @@ import {
   DailyProgressTaskItem,
   DailyProgressWidget,
 } from '../components/DailyProgressWidget';
+import { CancellationRangeModal } from '../components/CancellationRangeModal';
 import {
   calculateOverallAttendance,
   calculateSubjectAttendance,
   formatClassSlotsSummary,
   formatSlotTimeRange,
+  getActiveCancellationRangesForDate,
   getDayTimetableSlots,
   getEffectiveSlotsForDate,
   getEffectiveSlotsForSubjectOnDay,
+  getMatchingCancellationRange,
 } from '../utils/timetable';
 
 interface TodayViewProps {
@@ -105,6 +110,8 @@ interface TodayViewProps {
     newSubjectCode: string,
     endDate: string
   ) => void;
+  onSaveCancellationRange: (range: ClassCancellationRange) => void;
+  onDeleteCancellationRange: (rangeId: string) => void;
   onUpdateClassTopic: (taskId: string, dateKey: string, topic: string) => void;
   onReviewProblem: (problemId: string, solvedSolo: boolean) => void;
   onOpenNewTask: () => void;
@@ -143,6 +150,8 @@ export const TodayView: React.FC<TodayViewProps> = ({
   onMarkClassAttendance,
   onMarkAllDayAttended,
   onQuickSwapSlotForDate,
+  onSaveCancellationRange,
+  onDeleteCancellationRange,
   onUpdateClassTopic,
   onReviewProblem,
   onOpenNewTask,
@@ -160,6 +169,11 @@ export const TodayView: React.FC<TodayViewProps> = ({
   const [swappingSlotId, setSwappingSlotId] = useState<string | null>(null);
   const [swapSubjectCode, setSwapSubjectCode] = useState<string>('');
   const [swapEndDate, setSwapEndDate] = useState<string>('');
+  const [cancelRangeModalOpen, setCancelRangeModalOpen] = useState(false);
+  const [editingCancelRange, setEditingCancelRange] = useState<ClassCancellationRange | null>(null);
+  const [cancelRangeDefaultSubject, setCancelRangeDefaultSubject] = useState<string | undefined>(
+    undefined
+  );
   const todayKey = getDateKey();
   const [checkInDateKey, setCheckInDateKey] = useState<string>(todayKey);
 
@@ -325,6 +339,19 @@ export const TodayView: React.FC<TodayViewProps> = ({
   const checkInSlots = checkInEffective.slots;
   const checkInActiveOverrides = checkInEffective.activeOverrides;
 
+  const checkInActiveCancelRanges = useMemo(
+    () => getActiveCancellationRangesForDate(checkInDateKey, timetable),
+    [checkInDateKey, timetable]
+  );
+
+  const attendanceRecordByDateAndSlot = useMemo(() => {
+    const map = new Map<string, AttendanceRecord>();
+    for (const r of attendanceRecords) {
+      map.set(`${r.date}__${r.slotId}`, r);
+    }
+    return map;
+  }, [attendanceRecords]);
+
   const todayTimetableSlots = useMemo(
     () => getEffectiveSlotsForDate(todayKey, timetable).slots,
     [todayKey, timetable]
@@ -487,6 +514,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
     const missedCountForThis = missedDaysCountByTask.get(task.id) || 0;
     const isLc = isLeetCodeTask(task);
     const isTimetable = task.source === 'timetable';
+    const isReviseToday = isTimetable && task.dateModes?.[todayKey] === 'revise';
     const taskColor = getTaskColor(task);
     const todaySlots = isTimetable
       ? getEffectiveSlotsForSubjectOnDay(task.courseCode || task.category, todayKey, timetable)
@@ -494,6 +522,40 @@ export const TodayView: React.FC<TodayViewProps> = ({
     const todaySlotSummary = isTimetable ? formatClassSlotsSummary(todaySlots) : '';
     const todayClassTopic = task.classTopics?.[todayKey] || '';
     const isEditingTopic = editingTopicTaskId === task.id;
+    const recentPreviousTopics: string[] = (() => {
+      if (!isReviseToday) return [];
+      const seen = new Set<string>();
+      const list: string[] = [];
+      if (task.classTopics) {
+        const pastEntries = Object.entries(task.classTopics)
+          .filter(([d, text]) => d < todayKey && Boolean(text && text.trim()))
+          .sort((a, b) => b[0].localeCompare(a[0]));
+        for (const [, text] of pastEntries) {
+          const clean = text.trim();
+          const key = clean.toLowerCase();
+          if (!seen.has(key)) {
+            seen.add(key);
+            list.push(clean);
+          }
+          if (list.length >= 3) return list;
+        }
+      }
+      const subj = subjectByCode.get(task.courseCode || task.category);
+      if (subj?.syllabusTopics) {
+        for (let i = subj.syllabusTopics.length - 1; i >= 0; i -= 1) {
+          const item = subj.syllabusTopics[i];
+          if (!item.completed || !item.title.trim()) continue;
+          const clean = item.title.trim();
+          const key = clean.toLowerCase();
+          if (!seen.has(key)) {
+            seen.add(key);
+            list.push(clean);
+          }
+          if (list.length >= 3) break;
+        }
+      }
+      return list;
+    })();
 
     return (
       <div
@@ -565,9 +627,15 @@ export const TodayView: React.FC<TodayViewProps> = ({
               <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 mt-0.5 flex-wrap">
                 {isTimetable ? (
                   <>
-                    <span className="font-medium text-teal-700 dark:text-teal-400">
-                      Learn today&apos;s topic &amp; make notes
-                    </span>
+                    {isReviseToday ? (
+                      <span className="font-medium text-indigo-700 dark:text-indigo-400">
+                        Revise previous topics · Class cancelled
+                      </span>
+                    ) : (
+                      <span className="font-medium text-teal-700 dark:text-teal-400">
+                        Learn today&apos;s topic &amp; make notes
+                      </span>
+                    )}
                     {todaySlotSummary && (
                       <>
                         <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
@@ -629,9 +697,15 @@ export const TodayView: React.FC<TodayViewProps> = ({
                 )}
               </div>
 
-              {/* Inline Class Topic Capture for Timetable Subjects */}
+              {/* Inline Class Topic Capture (or Previous Topics Revision Prompt) for Timetable Subjects */}
               {isTimetable && (
-                <div className="mt-1.5">
+                <div className="mt-1.5 space-y-1">
+                  {isReviseToday && recentPreviousTopics.length > 0 && (
+                    <div className="text-xs text-slate-600 dark:text-slate-300">
+                      <span className="text-slate-400 dark:text-slate-500">Suggested to revise: </span>
+                      <span className="font-medium">{recentPreviousTopics.join(' · ')}</span>
+                    </div>
+                  )}
                   {isEditingTopic ? (
                     <form
                       onSubmit={(e) => {
@@ -646,7 +720,11 @@ export const TodayView: React.FC<TodayViewProps> = ({
                         autoFocus
                         value={topicDraft}
                         onChange={(e) => setTopicDraft(e.target.value)}
-                        placeholder="What topic was taught in today's class?"
+                        placeholder={
+                          isReviseToday
+                            ? 'Which previous topics did you revise?'
+                            : "What topic was taught in today's class?"
+                        }
                         className="flex-1 bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-md px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none"
                       />
                       <button
@@ -671,9 +749,15 @@ export const TodayView: React.FC<TodayViewProps> = ({
                         setEditingTopicTaskId(task.id);
                       }}
                       className="text-xs text-slate-700 dark:text-slate-300 hover:text-teal-700 dark:hover:text-teal-400 transition-colors cursor-pointer text-left"
-                      title="Click to edit today's class topic"
+                      title={
+                        isReviseToday
+                          ? 'Click to edit revised topics'
+                          : "Click to edit today's class topic"
+                      }
                     >
-                      <span className="text-slate-400 dark:text-slate-500">Today&apos;s topic: </span>
+                      <span className="text-slate-400 dark:text-slate-500">
+                        {isReviseToday ? 'Revised: ' : "Today's topic: "}
+                      </span>
                       <span className="font-medium">{todayClassTopic}</span>
                     </button>
                   ) : (
@@ -685,7 +769,9 @@ export const TodayView: React.FC<TodayViewProps> = ({
                       }}
                       className="text-[11px] text-slate-400 dark:text-slate-500 hover:text-teal-700 dark:hover:text-teal-400 transition-colors cursor-pointer"
                     >
-                      + Note topic taught in today&apos;s class
+                      {isReviseToday
+                        ? '+ Note topics revised today'
+                        : "+ Note topic taught in today's class"}
                     </button>
                   )}
                 </div>
@@ -1144,6 +1230,30 @@ export const TodayView: React.FC<TodayViewProps> = ({
                             ·
                           </span>
                           <span className="text-slate-500 dark:text-slate-400">{task.category}</span>
+                          {task.source === 'timetable' &&
+                            (() => {
+                              const reviseCount = missedDates.filter(
+                                (d) => task.dateModes?.[d] === 'revise'
+                              ).length;
+                              if (reviseCount === 0) return null;
+                              return (
+                                <>
+                                  <span
+                                    aria-hidden="true"
+                                    className="text-slate-300 dark:text-slate-600"
+                                  >
+                                    ·
+                                  </span>
+                                  <span className="font-medium text-indigo-700 dark:text-indigo-400">
+                                    {reviseCount === missedDates.length
+                                      ? 'Revise previous topics (class cancelled)'
+                                      : `Includes ${reviseCount} cancelled-class ${
+                                          reviseCount === 1 ? 'revision' : 'revisions'
+                                        }`}
+                                  </span>
+                                </>
+                              );
+                            })()}
                           <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
                             ·
                           </span>
@@ -1346,6 +1456,20 @@ export const TodayView: React.FC<TodayViewProps> = ({
 
               <button
                 type="button"
+                onClick={() => {
+                  setEditingCancelRange(null);
+                  setCancelRangeDefaultSubject(undefined);
+                  setCancelRangeModalOpen(true);
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 bg-white dark:bg-[#141923] hover:bg-indigo-50 dark:hover:bg-indigo-500/15 text-slate-700 hover:text-indigo-700 dark:text-slate-300 dark:hover:text-indigo-300 border border-slate-200 dark:border-slate-700 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                title="Cancel a subject or all classes across a date range"
+              >
+                <CalendarOff className="w-3.5 h-3.5" />
+                <span>Cancel Range</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={onOpenTimetable}
                 className="text-xs font-medium text-teal-700 dark:text-teal-400 hover:underline cursor-pointer whitespace-nowrap"
               >
@@ -1382,11 +1506,53 @@ export const TodayView: React.FC<TodayViewProps> = ({
             </div>
           )}
 
+          {checkInActiveCancelRanges.length > 0 && (
+            <div className="flex items-center justify-between gap-2 px-4 py-2.5 bg-indigo-50/70 dark:bg-indigo-950/25 border border-indigo-200 dark:border-indigo-500/30 rounded-xl text-xs text-indigo-900 dark:text-indigo-200">
+              <div className="flex items-center gap-2 flex-wrap">
+                <CalendarOff className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                <span className="font-semibold">Cancelled class range active</span>
+                <span aria-hidden="true" className="text-indigo-400 dark:text-indigo-600">
+                  ·
+                </span>
+                <span>
+                  {checkInActiveCancelRanges
+                    .map((r) => {
+                      const subjLabel =
+                        r.subjectCode === 'ALL'
+                          ? 'All Classes'
+                          : subjectByCode.get(r.subjectCode)?.shortName || r.subjectCode;
+                      const rangeDates =
+                        r.startDate === r.endDate
+                          ? formatReadableDate(r.startDate)
+                          : `${formatReadableDate(r.startDate)} – ${formatReadableDate(r.endDate)}`;
+                      return `${subjLabel} (${rangeDates}${r.reason ? ` · ${r.reason}` : ''})`;
+                    })
+                    .join(', ')}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingCancelRange(checkInActiveCancelRanges[0]);
+                  setCancelRangeDefaultSubject(undefined);
+                  setCancelRangeModalOpen(true);
+                }}
+                className="font-medium underline hover:opacity-80 whitespace-nowrap cursor-pointer shrink-0"
+              >
+                Edit Range
+              </button>
+            </div>
+          )}
+
           {checkInSlots.length > 0 ? (
             <div className="bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl divide-y divide-slate-100 dark:divide-slate-800/80 overflow-hidden">
               {checkInSlots.map((slot) => {
                 const subj = subjectByCode.get(slot.subjectCode);
-                const status = attendanceByDateAndSlot.get(`${checkInDateKey}__${slot.id}`) || null;
+                const attRec = attendanceRecordByDateAndSlot.get(`${checkInDateKey}__${slot.id}`);
+                const status = attRec?.status || null;
+                const matchingRange = getMatchingCancellationRange(checkInDateKey, slot, timetable);
+                const isAutoRangeCancelled =
+                  status === 'cancelled' && Boolean(attRec?.cancellationRangeId && matchingRange);
                 const stats = subj ? subjectAttendanceMap.get(subj.code) : undefined;
                 const slotColor = subj?.color || '#64748B';
                 const timeRange = formatSlotTimeRange(slot.startSlot, slot.endSlot);
@@ -1400,6 +1566,8 @@ export const TodayView: React.FC<TodayViewProps> = ({
                         ? 'bg-teal-50/35 dark:bg-teal-950/15'
                         : status === 'absent'
                         ? 'bg-amber-50/35 dark:bg-amber-950/10'
+                        : status === 'cancelled'
+                        ? 'bg-indigo-50/35 dark:bg-indigo-950/15'
                         : ''
                     }`}
                   >
@@ -1470,9 +1638,28 @@ export const TodayView: React.FC<TodayViewProps> = ({
                                         : 'On 75% safe line'
                                       : `Need ${stats.neededFor75} for 75%`}
                                   </span>
+                                  {stats.cancelled > 0 && (
+                                    <>
+                                      <span
+                                        aria-hidden="true"
+                                        className="text-slate-300 dark:text-slate-600"
+                                      >
+                                        ·
+                                      </span>
+                                      <span className="font-mono tabular-nums text-indigo-700 dark:text-indigo-400">
+                                        {stats.cancelled} cancelled
+                                      </span>
+                                    </>
+                                  )}
                                 </>
+                              ) : stats.cancelled > 0 ? (
+                                <span className="text-indigo-700 dark:text-indigo-400 font-medium">
+                                  {stats.cancelled} cancelled · excluded from attendance
+                                </span>
                               ) : (
-                                <span>Mark Attended to calculate attendance &amp; create 30m task</span>
+                                <span>
+                                  Mark Attended for new topic or Cancelled to revise previous topics
+                                </span>
                               )}
                             </>
                           )}
@@ -1525,23 +1712,33 @@ export const TodayView: React.FC<TodayViewProps> = ({
 
                         <button
                           type="button"
-                          onClick={() =>
-                            onMarkClassAttendance(
-                              checkInDateKey,
-                              slot.id,
-                              subj.code,
-                              status === 'cancelled' ? null : 'cancelled'
-                            )
-                          }
+                          onClick={() => {
+                            if (isAutoRangeCancelled && matchingRange) {
+                              setEditingCancelRange(matchingRange);
+                              setCancelRangeDefaultSubject(undefined);
+                              setCancelRangeModalOpen(true);
+                            } else {
+                              onMarkClassAttendance(
+                                checkInDateKey,
+                                slot.id,
+                                subj.code,
+                                status === 'cancelled' ? null : 'cancelled'
+                              );
+                            }
+                          }}
                           aria-pressed={status === 'cancelled'}
-                          title="Class cancelled or holiday — excluded from attendance"
+                          title={
+                            isAutoRangeCancelled && matchingRange
+                              ? `Auto-cancelled by range (${formatReadableDate(matchingRange.startDate)} – ${formatReadableDate(matchingRange.endDate)}) — click to edit range or mark Attended/Missed to override today`
+                              : 'Class cancelled — excluded from attendance & creates a Revise previous topics task'
+                          }
                           className={`px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
                             status === 'cancelled'
-                              ? 'bg-slate-700 dark:bg-slate-600 border-slate-700 dark:border-slate-600 text-white'
-                              : 'bg-white dark:bg-[#0D1117] border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                              ? 'bg-indigo-600 dark:bg-indigo-600 border-indigo-600 text-white'
+                              : 'bg-white dark:bg-[#0D1117] border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:border-indigo-300 hover:text-indigo-700 dark:hover:text-indigo-300'
                           }`}
                         >
-                          No Class
+                          Cancelled
                         </button>
 
                         <button
@@ -1575,6 +1772,52 @@ export const TodayView: React.FC<TodayViewProps> = ({
                       </span>
                     )}
                     </div>
+
+                    {/* Inline Range Context / Quick Multi-Day Prompt for Cancelled Classes */}
+                    {subj && status === 'cancelled' && !isSwapping && (
+                      <div className="pl-5.5 flex items-center justify-between gap-2 flex-wrap text-xs">
+                        {isAutoRangeCancelled && matchingRange ? (
+                          <>
+                            <span className="text-indigo-700 dark:text-indigo-300">
+                              Auto-cancelled ({formatReadableDate(matchingRange.startDate)}
+                              {matchingRange.endDate !== matchingRange.startDate
+                                ? ` – ${formatReadableDate(matchingRange.endDate)}`
+                                : ''}
+                              {matchingRange.reason ? ` · ${matchingRange.reason}` : ''}) · Mark
+                              Attended if held today
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingCancelRange(matchingRange);
+                                setCancelRangeDefaultSubject(undefined);
+                                setCancelRangeModalOpen(true);
+                              }}
+                              className="font-medium text-indigo-700 dark:text-indigo-400 hover:underline cursor-pointer whitespace-nowrap"
+                            >
+                              Edit range
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <span className="text-slate-500 dark:text-slate-400">
+                              Cancelled for multiple days?
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingCancelRange(null);
+                                setCancelRangeDefaultSubject(subj.code);
+                                setCancelRangeModalOpen(true);
+                              }}
+                              className="font-medium text-indigo-700 dark:text-indigo-400 hover:underline cursor-pointer whitespace-nowrap"
+                            >
+                              Set cancelled date range →
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    )}
 
                     {/* Inline Quick Temporary Swap Panel */}
                     {isSwapping && subj && (
@@ -1702,7 +1945,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
                 )}
               </div>
               <span className="text-xs text-slate-500 dark:text-slate-400">
-                Learn today&apos;s topic &amp; make notes (30m default, flexible)
+                Learn attended topics or revise previous topics if cancelled (30m default)
               </span>
             </div>
 
@@ -1712,7 +1955,8 @@ export const TodayView: React.FC<TodayViewProps> = ({
               </div>
             ) : (
               <div className="bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl px-5 py-4 text-xs text-slate-500 dark:text-slate-400">
-                Select <span className="font-medium text-slate-700 dark:text-slate-300">Attended</span> on any class above to generate its 30m topic &amp; notes task right here.
+                Select <span className="font-medium text-slate-700 dark:text-slate-300">Attended</span> on a class above to create a 30m topic &amp; notes task, or{' '}
+                <span className="font-medium text-indigo-700 dark:text-indigo-400">Cancelled</span> to create a Revise previous topics task.
               </div>
             )}
           </section>
@@ -1922,6 +2166,20 @@ export const TodayView: React.FC<TodayViewProps> = ({
           </div>
         </section>
       )}
+      {/* Cancel Class Date Range Modal */}
+      <CancellationRangeModal
+        open={cancelRangeModalOpen}
+        timetable={timetable}
+        initialRange={editingCancelRange}
+        defaultSubjectCode={cancelRangeDefaultSubject}
+        defaultDateKey={checkInDateKey}
+        onClose={() => {
+          setCancelRangeModalOpen(false);
+          setEditingCancelRange(null);
+        }}
+        onSave={onSaveCancellationRange}
+        onDelete={onDeleteCancellationRange}
+      />
     </div>
   );
 };

@@ -2,9 +2,11 @@ import React, { useMemo, useState } from 'react';
 import {
   CalendarClock,
   CalendarDays,
+  CalendarOff,
   Check,
   ChevronDown,
   ChevronUp,
+  Edit2,
   Eye,
   Minus,
   Plus,
@@ -15,6 +17,8 @@ import {
 } from 'lucide-react';
 import {
   AttendanceRecord,
+  AttendanceStatus,
+  ClassCancellationRange,
   StudyTask,
   SubjectTopicItem,
   TimetableConfig,
@@ -27,6 +31,7 @@ import {
   calculateOverallAttendance,
   calculateSubjectAttendance,
   calculateSubjectTopicProgress,
+  countAffectedClassesInRange,
   formatSlotTimeRange,
   getDefaultPlannedTopics,
   getDefaultTimetableConfig,
@@ -41,6 +46,7 @@ import {
 import { formatMinutesCompact, formatReadableDate, generateId, getDateKey } from '../utils/storage';
 import { TimetableUploadModal } from '../components/TimetableUploadModal';
 import { TemporaryOverrideModal } from '../components/TemporaryOverrideModal';
+import { CancellationRangeModal } from '../components/CancellationRangeModal';
 
 interface TimetableViewProps {
   timetable: TimetableConfig;
@@ -50,8 +56,10 @@ interface TimetableViewProps {
     next: TimetableConfig,
     toastInfo?: { title: string; body?: string }
   ) => void;
-  onAddManualAttendance: (subjectCode: string, status: 'attended' | 'absent') => void;
+  onAddManualAttendance: (subjectCode: string, status: AttendanceStatus) => void;
   onUndoLastAttendance: (subjectCode: string) => void;
+  onSaveCancellationRange: (range: ClassCancellationRange) => void;
+  onDeleteCancellationRange: (rangeId: string) => void;
 }
 
 const WEEKDAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -82,6 +90,8 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
   onUpdateTimetable,
   onAddManualAttendance,
   onUndoLastAttendance,
+  onSaveCancellationRange,
+  onDeleteCancellationRange,
 }) => {
   const todayWeekday = new Date().getDay(); // 0=Sun..6=Sat
   const todayKey = getDateKey();
@@ -91,9 +101,11 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
   const [newTopicDraft, setNewTopicDraft] = useState('');
   const [confirmReset, setConfirmReset] = useState(false);
 
-  // Upload & temporary schedule change modals + preview state
+  // Upload, temporary schedule change & cancelled range modals + preview state
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
   const [tempModalOpen, setTempModalOpen] = useState(false);
+  const [cancelRangeModalOpen, setCancelRangeModalOpen] = useState(false);
+  const [editingCancelRange, setEditingCancelRange] = useState<ClassCancellationRange | null>(null);
   const [previewOverrideId, setPreviewOverrideId] = useState<string | null>(null);
 
   // Slot editor modal state
@@ -202,6 +214,15 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
       return b.startDate.localeCompare(a.startDate);
     });
   }, [timetable.overrides, todayKey]);
+
+  const sortedCancellationRanges = useMemo(() => {
+    return [...(timetable.cancellationRanges || [])].sort((a, b) => {
+      const aActive = a.startDate <= todayKey && todayKey <= a.endDate ? 0 : a.startDate > todayKey ? 1 : 2;
+      const bActive = b.startDate <= todayKey && todayKey <= b.endDate ? 0 : b.startDate > todayKey ? 1 : 2;
+      if (aActive !== bActive) return aActive - bActive;
+      return b.startDate.localeCompare(a.startDate);
+    });
+  }, [timetable.cancellationRanges, todayKey]);
 
   const previewOverride = useMemo(
     () => sortedOverrides.find((ov) => ov.id === previewOverrideId) || null,
@@ -445,6 +466,18 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
 
           <button
             type="button"
+            onClick={() => {
+              setEditingCancelRange(null);
+              setCancelRangeModalOpen(true);
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-2 bg-white dark:bg-[#141923] hover:bg-indigo-50 dark:hover:bg-indigo-500/15 border border-slate-200 dark:border-slate-700 text-slate-700 hover:text-indigo-700 dark:text-slate-200 dark:hover:text-indigo-300 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <CalendarOff className="w-3.5 h-3.5" />
+            <span>Cancel Range</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => openNewSlotModal(todayWeekday >= 1 && todayWeekday <= 5 ? todayWeekday : 1, 2)}
             className="inline-flex items-center gap-1.5 px-3 py-2 bg-white dark:bg-[#141923] hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
@@ -548,6 +581,149 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
           </div>
         </div>
       </section>
+
+      {/* Cancelled Class Date Ranges Panel */}
+      {sortedCancellationRanges.length > 0 && (
+        <section className="space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <CalendarOff className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                Cancelled Class Ranges
+              </h2>
+              <span className="text-xs font-mono tabular-nums text-indigo-700 dark:text-indigo-400 font-medium">
+                {sortedCancellationRanges.length}
+              </span>
+            </div>
+            <span className="text-xs text-slate-500 dark:text-slate-400">
+              Excluded from attendance &amp; auto-generates Revise previous topics tasks as each day arrives
+            </span>
+          </div>
+
+          <div className="bg-white dark:bg-[#141923] border border-indigo-200 dark:border-indigo-500/30 rounded-2xl divide-y divide-indigo-100 dark:divide-slate-800/80 overflow-hidden">
+            {sortedCancellationRanges.map((range) => {
+              const isActiveNow = range.startDate <= todayKey && todayKey <= range.endDate;
+              const isEnded = range.endDate < todayKey;
+              const subj =
+                range.subjectCode === 'ALL' ? null : subjectByCode.get(range.subjectCode) || null;
+              const specificSlot = range.slotId
+                ? timetable.slots.find((s) => s.id === range.slotId)
+                : null;
+              const impact = countAffectedClassesInRange(range, timetable);
+
+              return (
+                <div
+                  key={range.id}
+                  className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                >
+                  <div className="flex items-start gap-3 min-w-0">
+                    <span
+                      className="mt-1.5 w-2.5 h-2.5 rounded-full shrink-0"
+                      style={{ backgroundColor: subj?.color || '#4F46E5' }}
+                    />
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                          {range.subjectCode === 'ALL'
+                            ? 'All Classes'
+                            : `${range.subjectCode} · ${subj?.name || range.subjectCode}`}
+                        </span>
+                        {specificSlot && (
+                          <>
+                            <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                              ·
+                            </span>
+                            <span className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                              {WEEKDAY_SHORT[specificSlot.dayOfWeek]}{' '}
+                              {formatSlotTimeRange(specificSlot.startSlot, specificSlot.endSlot)}
+                            </span>
+                          </>
+                        )}
+                        <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                          ·
+                        </span>
+                        <span
+                          className={`text-xs font-medium ${
+                            isActiveNow
+                              ? 'text-indigo-700 dark:text-indigo-400'
+                              : isEnded
+                              ? 'text-slate-400 dark:text-slate-500'
+                              : 'text-amber-700 dark:text-amber-400'
+                          }`}
+                        >
+                          {isActiveNow ? 'Active Today' : isEnded ? 'Completed' : 'Upcoming'}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 flex-wrap">
+                        <span className="font-mono tabular-nums">
+                          {formatReadableDate(range.startDate)}
+                          {range.endDate !== range.startDate
+                            ? ` – ${formatReadableDate(range.endDate)}`
+                            : ' (1 day)'}
+                        </span>
+                        <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                          ·
+                        </span>
+                        <span className="font-mono tabular-nums">
+                          {impact.totalSlots}{' '}
+                          {impact.totalSlots === 1 ? 'class affected' : 'classes affected'}
+                        </span>
+                        {range.reason && (
+                          <>
+                            <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                              ·
+                            </span>
+                            <span>{range.reason}</span>
+                          </>
+                        )}
+                        <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                          ·
+                        </span>
+                        <span
+                          className={
+                            range.autoCreateRevisionTask
+                              ? 'text-indigo-700 dark:text-indigo-400 font-medium'
+                              : ''
+                          }
+                        >
+                          {range.autoCreateRevisionTask
+                            ? 'Auto-revise task: On'
+                            : 'Attendance only'}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0 pl-5.5 sm:pl-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingCancelRange(range);
+                        setCancelRangeModalOpen(true);
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium bg-white dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-indigo-300 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <Edit2 className="w-3.5 h-3.5" />
+                      <span>Edit</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => onDeleteCancellationRange(range.id)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-500 hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                      title="Remove cancelled class range"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Remove</span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {/* Temporary Timetable Overrides Panel (shown when any temporary changes exist) */}
       {sortedOverrides.length > 0 && (
@@ -872,8 +1048,8 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
               Subjects, Attendance &amp; Topic Progress
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              {autoEnabledCount} of {timetable.subjects.length} subjects auto-generate review tasks
-              when attended. Click any topic ring to plan or check off syllabus topics.
+              {autoEnabledCount} of {timetable.subjects.length} subjects auto-generate topic tasks
+              when attended (or revise previous topics if cancelled). Click any topic ring to plan syllabus topics.
             </p>
           </div>
 
@@ -931,9 +1107,11 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
             const ringCircumference = 2 * Math.PI * ringRadius;
             const ringOffset = ringCircumference * (1 - topicProg.percentage / 100);
             const syllabusList = subj.syllabusTopics || [];
-            const completedClassDates = [...(subjTask?.completedDates || [])].sort((a, b) =>
-              b.localeCompare(a)
-            );
+            const completedClassDates = [
+              ...(subjTask?.completedDates || []).filter(
+                (d) => subjTask?.dateModes?.[d] !== 'revise'
+              ),
+            ].sort((a, b) => b.localeCompare(a));
 
             return (
               <div key={subj.code} className="px-5 py-4 space-y-3">
@@ -1022,7 +1200,16 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
                                     : 'Right on 75% safe threshold'
                                   : `Attend next ${stats.neededFor75} ${stats.neededFor75 === 1 ? 'class' : 'classes'} for 75%`}
                               </span>
+                              {stats.cancelled > 0 && (
+                                <span className="text-xs font-mono tabular-nums text-indigo-700 dark:text-indigo-400">
+                                  · {stats.cancelled} cancelled
+                                </span>
+                              )}
                             </>
+                          ) : stats.cancelled > 0 ? (
+                            <span className="text-xs text-indigo-700 dark:text-indigo-400 font-medium">
+                              {stats.cancelled} cancelled (excluded from 75%)
+                            </span>
                           ) : (
                             <span className="text-xs text-slate-400 dark:text-slate-500">
                               No attendance logged yet
@@ -1046,7 +1233,15 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
                             >
                               + Missed
                             </button>
-                            {stats.conducted > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => onAddManualAttendance(subj.code, 'cancelled')}
+                              className="px-2 py-0.5 rounded bg-slate-100 hover:bg-indigo-50 dark:bg-slate-800 dark:hover:bg-indigo-500/15 text-slate-600 hover:text-indigo-700 dark:text-slate-300 dark:hover:text-indigo-300 font-medium transition-colors cursor-pointer whitespace-nowrap"
+                              title="Log a cancelled class (excluded from attendance & creates Revise previous topics task)"
+                            >
+                              + Cancelled
+                            </button>
+                            {stats.conducted + stats.cancelled > 0 && (
                               <button
                                 type="button"
                                 onClick={() => onUndoLastAttendance(subj.code)}
@@ -1801,6 +1996,19 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
         timetable={timetable}
         onClose={() => setTempModalOpen(false)}
         onSaveOverride={handleSaveTemporaryOverride}
+      />
+
+      {/* Cancel Class Date Range Modal */}
+      <CancellationRangeModal
+        open={cancelRangeModalOpen}
+        timetable={timetable}
+        initialRange={editingCancelRange}
+        onClose={() => {
+          setCancelRangeModalOpen(false);
+          setEditingCancelRange(null);
+        }}
+        onSave={onSaveCancellationRange}
+        onDelete={onDeleteCancellationRange}
       />
     </div>
   );

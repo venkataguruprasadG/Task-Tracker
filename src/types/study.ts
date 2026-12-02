@@ -28,9 +28,12 @@ export interface StudyTask {
   archived?: boolean;
   source?: 'manual' | 'timetable'; // 'timetable' when auto-generated from Sem II timetable
   courseCode?: string; // e.g. '26CS632' for timetable subjects
-  classTopics?: Record<string, string>; // YYYY-MM-DD -> topic taught in class on that day
-  scheduledDates?: string[]; // Explicit YYYY-MM-DD dates generated when user marks a class Attended
+  classTopics?: Record<string, string>; // YYYY-MM-DD -> topic taught in class (or topics revised) on that day
+  scheduledDates?: string[]; // Explicit YYYY-MM-DD dates generated when user marks a class Attended or Cancelled
+  dateModes?: Record<string, TimetableTaskDateMode>; // YYYY-MM-DD -> 'learn' (attended) or 'revise' (class cancelled)
 }
+
+export type TimetableTaskDateMode = 'learn' | 'revise';
 
 export type AttendanceStatus = 'attended' | 'absent' | 'cancelled';
 
@@ -41,6 +44,8 @@ export interface AttendanceRecord {
   subjectCode: string; // TimetableSubject.code
   status: AttendanceStatus;
   updatedAt: string; // ISO timestamp
+  cancellationRangeId?: string; // Set on derived records generated from a ClassCancellationRange
+  skipAutoTask?: boolean; // True when a cancellation range opted out of auto-creating revision tasks
 }
 
 export interface SubjectTopicItem {
@@ -85,12 +90,24 @@ export interface TimetableOverride {
   createdAt: string;
 }
 
+export interface ClassCancellationRange {
+  id: string;
+  subjectCode: string; // Specific TimetableSubject.code or 'ALL' for all classes (holiday/break)
+  slotId?: string; // Optional specific weekly slot ID; omit to cancel all slots of that subject
+  startDate: string; // YYYY-MM-DD inclusive
+  endDate: string; // YYYY-MM-DD inclusive
+  reason?: string; // e.g. "Faculty on leave", "Conference week"
+  autoCreateRevisionTask: boolean; // Auto-generate "Revise previous topics" task on each cancelled class day
+  createdAt: string;
+}
+
 export interface TimetableConfig {
   semesterLabel: string;
   advisor: string;
   subjects: TimetableSubject[];
   slots: TimetableSlot[];
   overrides?: TimetableOverride[];
+  cancellationRanges?: ClassCancellationRange[];
 }
 
 export interface ParsedTimetableSubject {

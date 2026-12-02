@@ -186,6 +186,17 @@ export const FocusTimerCard: React.FC<FocusTimerCardProps> = ({
                 >
                   {isCatchUp ? 'Catching up' : 'Currently focusing on'}
                 </label>
+                {activeTask?.source === 'timetable' &&
+                  activeTask.dateModes?.[effectiveForDate] === 'revise' && (
+                    <>
+                      <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                        ·
+                      </span>
+                      <span className="font-medium text-indigo-700 dark:text-indigo-400">
+                        Class cancelled — Revise previous topics
+                      </span>
+                    </>
+                  )}
                 {isCatchUp && (
                   <>
                     <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">

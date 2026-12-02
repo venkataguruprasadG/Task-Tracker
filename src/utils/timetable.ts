@@ -1,13 +1,15 @@
 import {
   AttendanceRecord,
+  ClassCancellationRange,
   ParsedTimetableResponse,
   StudyTask,
   TimetableConfig,
   TimetableOverride,
   TimetableSlot,
   TimetableSubject,
+  TimetableTaskDateMode,
 } from '../types/study';
-import { generateId, getDateKey, getWeekdayOfDateKey } from './storage';
+import { addDaysToDateKey, generateId, getDateKey, getWeekdayOfDateKey } from './storage';
 
 const TIMETABLE_KEY = 'daily_study_timetable_v1';
 const ATTENDANCE_KEY = 'daily_study_attendance_v1';
@@ -354,6 +356,7 @@ export function getDefaultTimetableConfig(): TimetableConfig {
     subjects,
     slots,
     overrides: [],
+    cancellationRanges: [],
   };
 }
 
@@ -382,6 +385,7 @@ export function loadTimetableConfig(): TimetableConfig {
       })),
       slots: parsed.slots,
       overrides: Array.isArray(parsed.overrides) ? parsed.overrides : [],
+      cancellationRanges: Array.isArray(parsed.cancellationRanges) ? parsed.cancellationRanges : [],
     };
   } catch {
     return getDefaultTimetableConfig();
@@ -542,11 +546,12 @@ export function calculateSubjectTopicProgress(
   const completedDates = task?.completedDates || [];
   const skippedSet = new Set(task?.skippedDates || []);
   const completedSet = new Set(completedDates);
-  const completedFromClasses = completedDates.length;
+  const dateModes = task?.dateModes || {};
+  const completedFromClasses = completedDates.filter((d) => dateModes[d] !== 'revise').length;
 
   const scheduledDates = task?.scheduledDates || [];
   const inProgressClassTopics = scheduledDates.filter(
-    (d) => !completedSet.has(d) && !skippedSet.has(d)
+    (d) => dateModes[d] !== 'revise' && !completedSet.has(d) && !skippedSet.has(d)
   ).length;
 
   const completedTopics = completedFromSyllabus + completedFromClasses;
@@ -646,6 +651,140 @@ export function getEffectiveSlotsForSubjectOnDay(
     .sort((a, b) => a.startSlot - b.startSlot);
 }
 
+const MAX_CANCELLATION_RANGE_DAYS = 180;
+
+export function matchesCancellationRange(
+  dateKey: string,
+  slot: TimetableSlot,
+  range: ClassCancellationRange
+): boolean {
+  if (slot.subjectCode === 'MENTORING') return false;
+  if (dateKey < range.startDate || dateKey > range.endDate) return false;
+  if (range.subjectCode !== 'ALL' && slot.subjectCode !== range.subjectCode) return false;
+  if (range.slotId && slot.id !== range.slotId) return false;
+  return true;
+}
+
+export function getMatchingCancellationRange(
+  dateKey: string,
+  slot: TimetableSlot,
+  config: TimetableConfig
+): ClassCancellationRange | null {
+  const ranges = config.cancellationRanges || [];
+  for (let i = ranges.length - 1; i >= 0; i -= 1) {
+    if (matchesCancellationRange(dateKey, slot, ranges[i])) {
+      return ranges[i];
+    }
+  }
+  return null;
+}
+
+export function getActiveCancellationRangesForDate(
+  dateKey: string,
+  config: TimetableConfig
+): ClassCancellationRange[] {
+  const ranges = config.cancellationRanges || [];
+  if (ranges.length === 0) return [];
+  const { slots } = getEffectiveSlotsForDate(dateKey, config);
+  return ranges.filter(
+    (r) =>
+      dateKey >= r.startDate &&
+      dateKey <= r.endDate &&
+      slots.some((sl) => matchesCancellationRange(dateKey, sl, r))
+  );
+}
+
+export function countAffectedClassesInRange(
+  range: Pick<ClassCancellationRange, 'subjectCode' | 'slotId' | 'startDate' | 'endDate'>,
+  config: TimetableConfig
+): { totalSlots: number; dates: string[] } {
+  if (!range.startDate || !range.endDate || range.endDate < range.startDate) {
+    return { totalSlots: 0, dates: [] };
+  }
+  const pseudoRange: ClassCancellationRange = {
+    id: 'preview',
+    subjectCode: range.subjectCode,
+    slotId: range.slotId,
+    startDate: range.startDate,
+    endDate: range.endDate,
+    autoCreateRevisionTask: true,
+    createdAt: '',
+  };
+  let totalSlots = 0;
+  const dates: string[] = [];
+
+  for (let offset = 0; offset < MAX_CANCELLATION_RANGE_DAYS; offset += 1) {
+    const d = addDaysToDateKey(range.startDate, offset);
+    if (d > range.endDate) break;
+    const { slots } = getEffectiveSlotsForDate(d, config);
+    const matched = slots.filter((sl) => matchesCancellationRange(d, sl, pseudoRange));
+    if (matched.length > 0) {
+      totalSlots += matched.length;
+      dates.push(d);
+    }
+  }
+
+  return { totalSlots, dates };
+}
+
+/**
+ * Merges explicit manual attendance records with auto-derived 'cancelled' records
+ * from active/past ClassCancellationRanges up to `upToDateKey` (default today).
+ * Any explicit manual attendance entry for a (date, slotId) always takes precedence.
+ */
+export function getEffectiveAttendanceRecords(
+  manualRecords: AttendanceRecord[],
+  config: TimetableConfig,
+  upToDateKey: string = getDateKey()
+): AttendanceRecord[] {
+  const ranges = config.cancellationRanges || [];
+  if (ranges.length === 0) return manualRecords;
+
+  const subjectCodes = new Set(config.subjects.map((s) => s.code));
+  const manualKeySet = new Set(manualRecords.map((r) => `${r.date}__${r.slotId}`));
+  const derivedByKey = new Map<string, AttendanceRecord>();
+
+  for (const range of ranges) {
+    if (!range.startDate || !range.endDate || range.startDate > upToDateKey) continue;
+    const clampedEnd = range.endDate < upToDateKey ? range.endDate : upToDateKey;
+    if (clampedEnd < range.startDate) continue;
+
+    for (let offset = 0; offset < MAX_CANCELLATION_RANGE_DAYS; offset += 1) {
+      const d = addDaysToDateKey(range.startDate, offset);
+      if (d > clampedEnd) break;
+      const { slots } = getEffectiveSlotsForDate(d, config);
+
+      for (const slot of slots) {
+        if (!subjectCodes.has(slot.subjectCode)) continue;
+        if (!matchesCancellationRange(d, slot, range)) continue;
+
+        const key = `${d}__${slot.id}`;
+        if (manualKeySet.has(key)) continue;
+
+        const existingDerived = derivedByKey.get(key);
+        // If multiple ranges overlap the same slot, enable revision task if any matching range requests it
+        const skipAutoTask = existingDerived
+          ? Boolean(existingDerived.skipAutoTask) && !range.autoCreateRevisionTask
+          : !range.autoCreateRevisionTask;
+
+        derivedByKey.set(key, {
+          id: `range-${range.id}__${key}`,
+          date: d,
+          slotId: slot.id,
+          subjectCode: slot.subjectCode,
+          status: 'cancelled',
+          updatedAt: range.createdAt,
+          cancellationRangeId: range.id,
+          skipAutoTask,
+        });
+      }
+    }
+  }
+
+  if (derivedByKey.size === 0) return manualRecords;
+  return [...manualRecords, ...Array.from(derivedByKey.values())];
+}
+
 /**
  * Computes how a given weekday looks when previewing a specific temporary override
  * (or viewing the base permanent schedule when previewOverride is null).
@@ -714,12 +853,13 @@ export function formatClassSlotsSummary(slotsForDay: TimetableSlot[]): string {
 }
 
 /**
- * Synchronizes timetable subjects + attended class records into StudyTask items.
+ * Synchronizes timetable subjects + attendance records into StudyTask items.
  * - Preserves all manual tasks (NxtWave, LeetCode, C++, DSA, custom tasks).
  * - Creates or updates one StudyTask per timetable subject with its unique color and default target (30m).
- * - Populates `scheduledDates` strictly from dates where the user marked at least one class Attended
- *   (so marking a class Attended immediately generates the "Learn today's topic & make notes" task,
- *   and if unfinished, carries it into Due From Previous Days).
+ * - Populates `scheduledDates` and `dateModes`:
+ *   - 'attended' -> 'learn' ("Learn today's topic & make notes")
+ *   - 'cancelled' -> 'revise' ("Revise previous topics")
+ *   If a subject has both an attended slot and a cancelled slot on the same date, 'learn' takes priority.
  */
 export function syncTimetableTasks(
   existingTasks: StudyTask[],
@@ -732,16 +872,22 @@ export function syncTimetableTasks(
     taskMap.set(t.id, t);
   }
 
-  // Group unique attended dates by subjectCode
-  const attendedDatesBySubject = new Map<string, Set<string>>();
+  // Group scheduled dates and modes ('learn' | 'revise') by subjectCode
+  const dateModeBySubject = new Map<string, Map<string, TimetableTaskDateMode>>();
   for (const rec of attendanceRecords) {
-    if (rec.status !== 'attended') continue;
-    let set = attendedDatesBySubject.get(rec.subjectCode);
-    if (!set) {
-      set = new Set<string>();
-      attendedDatesBySubject.set(rec.subjectCode, set);
+    if (rec.status !== 'attended' && rec.status !== 'cancelled') continue;
+    if (rec.status === 'cancelled' && rec.skipAutoTask) continue;
+    let map = dateModeBySubject.get(rec.subjectCode);
+    if (!map) {
+      map = new Map<string, TimetableTaskDateMode>();
+      dateModeBySubject.set(rec.subjectCode, map);
     }
-    set.add(rec.date);
+    const incomingMode: TimetableTaskDateMode = rec.status === 'attended' ? 'learn' : 'revise';
+    const currentMode = map.get(rec.date);
+    // 'learn' takes priority over 'revise' if both occurred for the same subject on the same date
+    if (!currentMode || incomingMode === 'learn') {
+      map.set(rec.date, incomingMode);
+    }
   }
 
   const activeSubjectTaskIds = new Set<string>();
@@ -751,19 +897,37 @@ export function syncTimetableTasks(
   for (const subject of config.subjects) {
     const taskId = getTimetableTaskId(subject.code);
     const daysOfWeek = getSubjectWeekdays(subject.code, config.slots);
-    const attendedDates = Array.from(attendedDatesBySubject.get(subject.code) || []).sort();
+    const subjectDateModesMap = dateModeBySubject.get(subject.code) || new Map<string, TimetableTaskDateMode>();
+    const activeDatesFromAttendance = Array.from(subjectDateModesMap.keys()).sort();
     const shouldBeActive = subject.autoCreateTasks;
     const existing = taskMap.get(taskId);
 
     const earliestDate =
-      attendedDates.length > 0 && (!existing?.startDate || attendedDates[0] < existing.startDate)
-        ? attendedDates[0]
+      activeDatesFromAttendance.length > 0 &&
+      (!existing?.startDate || activeDatesFromAttendance[0] < existing.startDate)
+        ? activeDatesFromAttendance[0]
         : existing?.startDate || todayKey;
+
+    const mergedDateModes: Record<string, TimetableTaskDateMode> = {};
+    // Preserve mode for already-completed historical dates so history/progress stays consistent
+    if (existing?.completedDates && existing.dateModes) {
+      for (const completedDate of existing.completedDates) {
+        if (existing.dateModes[completedDate]) {
+          mergedDateModes[completedDate] = existing.dateModes[completedDate];
+        }
+      }
+    }
+    for (const [dateKey, mode] of subjectDateModesMap.entries()) {
+      mergedDateModes[dateKey] = mode;
+    }
 
     if (existing) {
       activeSubjectTaskIds.add(taskId);
-      // Keep any date already marked completed so history is never lost, plus all attended dates
-      const scheduledSet = new Set<string>([...attendedDates, ...(existing.completedDates || [])]);
+      // Keep any date already marked completed so history is never lost, plus all attended/cancelled dates
+      const scheduledSet = new Set<string>([
+        ...activeDatesFromAttendance,
+        ...(existing.completedDates || []),
+      ]);
       syncedTimetableTasks.push({
         ...existing,
         title: subject.name,
@@ -778,6 +942,7 @@ export function syncTimetableTasks(
         source: 'timetable',
         courseCode: subject.code,
         scheduledDates: Array.from(scheduledSet).sort(),
+        dateModes: mergedDateModes,
         archived: !shouldBeActive,
       });
     } else if (shouldBeActive) {
@@ -801,7 +966,8 @@ export function syncTimetableTasks(
         source: 'timetable',
         courseCode: subject.code,
         classTopics: {},
-        scheduledDates: attendedDates,
+        scheduledDates: activeDatesFromAttendance,
+        dateModes: mergedDateModes,
       });
     }
   }
