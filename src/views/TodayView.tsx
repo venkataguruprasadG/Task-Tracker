@@ -12,6 +12,7 @@ import {
   Coffee,
   Edit2,
   Flame,
+  FolderKanban,
   Pause,
   Play,
   Plus,
@@ -25,6 +26,8 @@ import {
   AttendanceStatus,
   ClassCancellationRange,
   LeetCodeProblem,
+  ProjectChecklistItem,
+  ProjectItem,
   StudySession,
   StudyTask,
   TimerMode,
@@ -72,9 +75,16 @@ import {
   getEffectiveSlotsForSubjectOnDay,
   getMatchingCancellationRange,
 } from '../utils/timetable';
+import {
+  formatProjectScheduleLabel,
+  getNextProjectScheduledDate,
+  getProjectTaskId,
+  isProjectScheduledOnDate,
+} from '../utils/projects';
 
 interface TodayViewProps {
   tasks: StudyTask[];
+  projects: ProjectItem[];
   sessions: StudySession[];
   leetcodeProblems: LeetCodeProblem[];
   timetable: TimetableConfig;
@@ -82,14 +92,21 @@ interface TodayViewProps {
   selectedTaskId: string;
   selectedForDate: string;
   activeRevisionProblem: LeetCodeProblem | null;
+  activeProjectChecklistItem: { project: ProjectItem; item: ProjectChecklistItem } | null;
   onSelectTask: (taskId: string, forDate?: string) => void;
   onSelectRevisionProblem: (problem: LeetCodeProblem) => void;
   onClearRevisionFocus: () => void;
+  onClearProjectChecklistFocus: () => void;
   timer: ActiveTimerState | null;
   elapsedSeconds: number;
   timerMode: TimerMode;
   onChangeMode: (mode: TimerMode) => void;
-  onStartTimer: (taskId: string, forDate: string, revisionProblemId?: string) => void;
+  onStartTimer: (
+    taskId: string,
+    forDate: string,
+    revisionProblemId?: string,
+    projectChecklistItemId?: string
+  ) => void;
   onPauseTimer: () => void;
   onResumeTimer: () => void;
   onResetTimer: () => void;
@@ -121,15 +138,29 @@ interface TodayViewProps {
   onOpenNewTask: () => void;
   onOpenEditTask: (task: StudyTask) => void;
   onDeleteTask: (taskId: string) => void;
-  onOpenManualLog: (taskId: string, forDate?: string) => void;
+  onOpenManualLog: (taskId: string, forDate?: string, projectChecklistItemId?: string) => void;
   onOpenTimetable: () => void;
   onOpenCalendarOnDate: (dateKey: string) => void;
+  onOpenNewProject: () => void;
+  onOpenProjects: () => void;
+  onFocusProject: (projectId: string, checklistItemId?: string) => void;
+  onOpenManualLogProject: (projectId: string, checklistItemId?: string) => void;
+  onAddChecklistItem: (
+    projectId: string,
+    title: string,
+    targetMinutes: number,
+    startFocusImmediately?: boolean
+  ) => void;
+  onToggleChecklistItem: (projectId: string, itemId: string) => void;
   onEnterMiniMode: () => void;
   isElectron: boolean;
 }
 
+const PROJECT_TARGET_OPTIONS = [15, 20, 30, 45, 60, 90, 120];
+
 export const TodayView: React.FC<TodayViewProps> = ({
   tasks,
+  projects,
   sessions,
   leetcodeProblems,
   timetable,
@@ -137,9 +168,11 @@ export const TodayView: React.FC<TodayViewProps> = ({
   selectedTaskId,
   selectedForDate,
   activeRevisionProblem,
+  activeProjectChecklistItem,
   onSelectTask,
   onSelectRevisionProblem,
   onClearRevisionFocus,
+  onClearProjectChecklistFocus,
   timer,
   elapsedSeconds,
   timerMode,
@@ -165,6 +198,12 @@ export const TodayView: React.FC<TodayViewProps> = ({
   onOpenManualLog,
   onOpenTimetable,
   onOpenCalendarOnDate,
+  onOpenNewProject,
+  onOpenProjects,
+  onFocusProject,
+  onOpenManualLogProject,
+  onAddChecklistItem,
+  onToggleChecklistItem,
   onEnterMiniMode,
   isElectron,
 }) => {
@@ -172,6 +211,9 @@ export const TodayView: React.FC<TodayViewProps> = ({
   const [confirmSkipTaskId, setConfirmSkipTaskId] = useState<string | null>(null);
   const [editingTopicTaskId, setEditingTopicTaskId] = useState<string | null>(null);
   const [topicDraft, setTopicDraft] = useState<string>('');
+  const [quickAddProjectId, setQuickAddProjectId] = useState<string | null>(null);
+  const [quickChecklistTitle, setQuickChecklistTitle] = useState<string>('');
+  const [quickChecklistTarget, setQuickChecklistTarget] = useState<number>(30);
   const [swappingSlotId, setSwappingSlotId] = useState<string | null>(null);
   const [swapSubjectCode, setSwapSubjectCode] = useState<string>('');
   const [swapEndDate, setSwapEndDate] = useState<string>('');
@@ -310,7 +352,8 @@ export const TodayView: React.FC<TodayViewProps> = ({
   }, [scheduledTodayHabits, todayKey, timetable]);
 
   const scheduledTodayPersonalHabits = useMemo(
-    () => scheduledTodayHabits.filter((t) => t.source !== 'timetable'),
+    () =>
+      scheduledTodayHabits.filter((t) => t.source !== 'timetable' && t.source !== 'project'),
     [scheduledTodayHabits]
   );
 
@@ -320,12 +363,50 @@ export const TodayView: React.FC<TodayViewProps> = ({
       tasks.filter(
         (t) =>
           !t.archived &&
+          t.source !== 'project' &&
           isRecurringTask(t) &&
           !isTaskScheduledOnDate(t, todayKey) &&
           (t.source !== 'timetable' || Boolean(t.paused))
       ),
     [tasks, todayKey]
   );
+
+  // Active personal/side projects shown in the dedicated Projects section on Today
+  const activeProjects = useMemo(() => {
+    return projects
+      .filter((p) => p.status === 'active')
+      .sort((a, b) => {
+        const aSched = isProjectScheduledOnDate(a, todayKey) ? 0 : a.scheduleType === 'flexible' ? 1 : 2;
+        const bSched = isProjectScheduledOnDate(b, todayKey) ? 0 : b.scheduleType === 'flexible' ? 1 : 2;
+        if (aSched !== bSched) return aSched - bSched;
+        return b.createdAt.localeCompare(a.createdAt);
+      });
+  }, [projects, todayKey]);
+
+  const projectTodayStats = useMemo(() => {
+    const todaySecsByProject = new Map<string, number>();
+    const totalSecsByChecklistId = new Map<string, number>();
+    const taskIdToProjectId = new Map<string, string>();
+
+    for (const p of projects) {
+      taskIdToProjectId.set(getProjectTaskId(p.id), p.id);
+    }
+
+    for (const s of sessions) {
+      if (s.projectChecklistItemId) {
+        totalSecsByChecklistId.set(
+          s.projectChecklistItemId,
+          (totalSecsByChecklistId.get(s.projectChecklistItemId) || 0) + s.durationSeconds
+        );
+      }
+      const projId = taskIdToProjectId.get(s.taskId);
+      if (projId && s.date === todayKey) {
+        todaySecsByProject.set(projId, (todaySecsByProject.get(projId) || 0) + s.durationSeconds);
+      }
+    }
+
+    return { todaySecsByProject, totalSecsByChecklistId };
+  }, [projects, sessions, todayKey]);
 
   const hasAnyActiveTimetableSubjects = useMemo(
     () => timetable.subjects.some((s) => s.autoCreateTasks),
@@ -478,7 +559,18 @@ export const TodayView: React.FC<TodayViewProps> = ({
     const activeOneTimeForToday = oneTimeTasks.filter(
       (t) => t.completedDates.length === 0 || t.completedDates.includes(todayKey)
     );
-    const todaysTasks = [...scheduledTodayHabits, ...activeOneTimeForToday];
+    const scheduledIds = new Set(scheduledTodayHabits.map((t) => t.id));
+    const activeWorkedFlexibleProjects = tasks.filter((t) => {
+      if (t.archived || t.source !== 'project' || scheduledIds.has(t.id)) return false;
+      const savedToday = secondsByTaskAndForDate.get(`${t.id}__${todayKey}`) || 0;
+      const isTimedNow = Boolean(timer && !timer.revisionProblemId && timer.taskId === t.id);
+      return savedToday > 0 || isTimedNow;
+    });
+    const todaysTasks = [
+      ...scheduledTodayHabits,
+      ...activeWorkedFlexibleProjects,
+      ...activeOneTimeForToday,
+    ];
 
     return todaysTasks.map((task, idx) => {
       const savedSecs = secondsByTaskAndForDate.get(`${task.id}__${todayKey}`) || 0;
@@ -502,6 +594,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
       };
     });
   }, [
+    tasks,
     scheduledTodayHabits,
     oneTimeTasks,
     todayKey,
@@ -510,9 +603,21 @@ export const TodayView: React.FC<TodayViewProps> = ({
     timer,
   ]);
 
-  const selectedLoggedSeconds = activeRevisionProblem
-    ? 0
-    : secondsByTaskAndForDate.get(`${selectedTaskId}__${selectedForDate || todayKey}`) || 0;
+  const selectedLoggedSeconds = useMemo(() => {
+    if (activeRevisionProblem) return 0;
+    if (activeProjectChecklistItem) {
+      return projectTodayStats.totalSecsByChecklistId.get(activeProjectChecklistItem.item.id) || 0;
+    }
+    return secondsByTaskAndForDate.get(`${selectedTaskId}__${selectedForDate || todayKey}`) || 0;
+  }, [
+    activeRevisionProblem,
+    activeProjectChecklistItem,
+    projectTodayStats,
+    secondsByTaskAndForDate,
+    selectedTaskId,
+    selectedForDate,
+    todayKey,
+  ]);
 
   const renderTaskRow = (task: StudyTask) => {
     const isDoneToday = task.completedDates.includes(todayKey);
@@ -836,6 +941,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
             type="button"
             onClick={() => {
               onClearRevisionFocus();
+              onClearProjectChecklistFocus();
               onSelectTask(task.id, todayKey);
               if (!isRunningThis) onStartTimer(task.id, todayKey);
             }}
@@ -933,6 +1039,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
         items={dailyProgressItems}
         onSelectTask={(taskId) => {
           onClearRevisionFocus();
+          onClearProjectChecklistFocus();
           onSelectTask(taskId, todayKey);
         }}
       />
@@ -943,8 +1050,10 @@ export const TodayView: React.FC<TodayViewProps> = ({
         selectedTaskId={selectedTaskId}
         selectedForDate={selectedForDate}
         activeRevisionProblem={activeRevisionProblem}
+        activeProjectChecklistItem={activeProjectChecklistItem}
         onSelectTask={onSelectTask}
         onClearRevisionFocus={onClearRevisionFocus}
+        onClearProjectChecklistFocus={onClearProjectChecklistFocus}
         timer={timer}
         elapsedSeconds={elapsedSeconds}
         loggedSecondsForSelection={selectedLoggedSeconds}
@@ -2140,6 +2249,331 @@ export const TodayView: React.FC<TodayViewProps> = ({
         ) : (
           <div className="bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl divide-y divide-slate-100 dark:divide-slate-800/80 overflow-hidden">
             {scheduledTodayPersonalHabits.map(renderTaskRow)}
+          </div>
+        )}
+      </section>
+
+      {/* Projects (Individual Labels, Flexible or Scheduled, Optional Checklist Tasks) */}
+      <section className="space-y-3">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2">
+            <FolderKanban className="w-4 h-4 text-teal-600 dark:text-teal-400 shrink-0" />
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              Projects
+            </h2>
+            {activeProjects.length > 0 && (
+              <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                {activeProjects.length}
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-3 text-xs">
+            <button
+              type="button"
+              onClick={onOpenNewProject}
+              className="inline-flex items-center gap-1 font-medium text-teal-700 dark:text-teal-400 hover:underline cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>New project</span>
+            </button>
+            <button
+              type="button"
+              onClick={onOpenProjects}
+              className="font-medium text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 cursor-pointer"
+            >
+              Manage all
+            </button>
+          </div>
+        </div>
+
+        {activeProjects.length === 0 ? (
+          <div className="bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="text-xs text-slate-500 dark:text-slate-400">
+              Track each personal project under its own label and color — work flexibly anytime or
+              every few days, with optional focusable checklist tasks.
+            </div>
+            <button
+              type="button"
+              onClick={onOpenNewProject}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-teal-50 dark:bg-slate-800 dark:hover:bg-teal-500/15 text-slate-800 hover:text-teal-800 dark:text-slate-200 dark:hover:text-teal-300 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap self-start sm:self-auto shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Create Project</span>
+            </button>
+          </div>
+        ) : (
+          <div className="bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl divide-y divide-slate-100 dark:divide-slate-800/80 overflow-hidden">
+            {activeProjects.map((project) => {
+              const projTaskId = getProjectTaskId(project.id);
+              const scheduledToday = isProjectScheduledOnDate(project, todayKey);
+              const nextDate = !scheduledToday
+                ? getNextProjectScheduledDate(project, todayKey)
+                : null;
+              const todaySecs = projectTodayStats.todaySecsByProject.get(project.id) || 0;
+              const isDirectlyRunning =
+                timer !== null &&
+                timer.taskId === projTaskId &&
+                !timer.projectChecklistItemId &&
+                !timer.revisionProblemId &&
+                timer.isRunning;
+              const openChecklist = project.checklist.filter((c) => !c.completed);
+              const isQuickAdding = quickAddProjectId === project.id;
+
+              return (
+                <div key={project.id} className="px-5 py-4 space-y-3">
+                  {/* Project Main Row */}
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-start gap-3 min-w-0 flex-1">
+                      <span
+                        className="mt-1.5 w-2.5 h-2.5 rounded-full shrink-0"
+                        style={{ backgroundColor: project.color }}
+                      />
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                            {project.name}
+                          </span>
+                          {scheduledToday && (
+                            <span className="text-xs font-medium text-teal-700 dark:text-teal-400">
+                              · Scheduled today
+                            </span>
+                          )}
+                          {isDirectlyRunning && (
+                            <span className="text-xs font-mono text-teal-700 dark:text-teal-400 font-medium">
+                              · Running
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 flex-wrap">
+                          <span>{formatProjectScheduleLabel(project)}</span>
+                          {nextDate && (
+                            <>
+                              <span
+                                aria-hidden="true"
+                                className="text-slate-300 dark:text-slate-600"
+                              >
+                                ·
+                              </span>
+                              <span>Next {formatReadableDate(nextDate)}</span>
+                            </>
+                          )}
+                          <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                            ·
+                          </span>
+                          <span className="font-mono tabular-nums">
+                            Target {formatMinutesCompact(project.defaultTargetMinutes)}
+                          </span>
+                          {todaySecs > 0 && (
+                            <>
+                              <span
+                                aria-hidden="true"
+                                className="text-slate-300 dark:text-slate-600"
+                              >
+                                ·
+                              </span>
+                              <span className="font-mono tabular-nums text-teal-700 dark:text-teal-400 font-medium">
+                                {formatSecondsHuman(todaySecs)} today
+                              </span>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0 pl-5.5 sm:pl-0 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() => onFocusProject(project.id)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-teal-50 dark:bg-slate-800 dark:hover:bg-teal-500/15 text-slate-800 hover:text-teal-800 dark:text-slate-200 dark:hover:text-teal-300 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <Play className="w-3 h-3 fill-current" />
+                        <span>{isDirectlyRunning ? 'Running' : 'Focus'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => onOpenManualLogProject(project.id)}
+                        className="px-2.5 py-1.5 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        + Log
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (isQuickAdding) {
+                            setQuickAddProjectId(null);
+                          } else {
+                            setQuickAddProjectId(project.id);
+                            setQuickChecklistTitle('');
+                            setQuickChecklistTarget(project.defaultTargetMinutes || 30);
+                          }
+                        }}
+                        className="px-2.5 py-1.5 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-teal-700 dark:hover:text-teal-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                        title="Create an optional focusable checklist task on the spot"
+                      >
+                        + Task
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Open Optional Checklist Tasks inside this project */}
+                  {openChecklist.length > 0 && (
+                    <div className="pl-5.5 space-y-1.5">
+                      {openChecklist.map((item) => {
+                        const savedSecs =
+                          projectTodayStats.totalSecsByChecklistId.get(item.id) || 0;
+                        const isRunningItem =
+                          timer !== null &&
+                          timer.taskId === projTaskId &&
+                          timer.projectChecklistItemId === item.id &&
+                          timer.isRunning;
+                        const liveSecs =
+                          timer !== null &&
+                          timer.taskId === projTaskId &&
+                          timer.projectChecklistItemId === item.id
+                            ? elapsedSeconds
+                            : 0;
+                        const totalSecs = savedSecs + liveSecs;
+                        const targetSecs = Math.max(60, item.targetMinutes * 60);
+                        const pct = Math.min(100, Math.round((totalSecs / targetSecs) * 100));
+                        const extraMins =
+                          totalSecs > targetSecs
+                            ? Math.floor((totalSecs - targetSecs) / 60)
+                            : 0;
+
+                        return (
+                          <div
+                            key={item.id}
+                            className={`px-3.5 py-2.5 rounded-xl border transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
+                              isRunningItem
+                                ? 'bg-teal-50/60 dark:bg-teal-950/20 border-teal-200 dark:border-teal-500/35'
+                                : 'bg-slate-50/75 dark:bg-[#0D1117]/60 border-slate-200/75 dark:border-slate-800'
+                            }`}
+                          >
+                            <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                              <button
+                                type="button"
+                                onClick={() => onToggleChecklistItem(project.id, item.id)}
+                                className="mt-0.5 text-slate-400 hover:text-teal-600 dark:hover:text-teal-400 transition-colors cursor-pointer shrink-0"
+                                aria-label={`Mark ${item.title} complete`}
+                              >
+                                <Circle className="w-4 h-4" />
+                              </button>
+                              <div className="min-w-0 flex-1 space-y-1.5">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="text-xs sm:text-sm font-medium text-slate-800 dark:text-slate-200">
+                                    {item.title}
+                                  </span>
+                                  {isRunningItem && (
+                                    <span className="text-[11px] font-mono text-teal-700 dark:text-teal-400 font-medium">
+                                      · Active
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-2.5 max-w-xs">
+                                  <div className="flex-1 h-1 bg-slate-200/80 dark:bg-slate-800 rounded-full overflow-hidden">
+                                    <div
+                                      className="h-full rounded-full transition-all duration-300"
+                                      style={{ width: `${pct}%`, backgroundColor: project.color }}
+                                    />
+                                  </div>
+                                  <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 shrink-0">
+                                    {formatMinutesCompact(totalSecs / 60)}
+                                    {extraMins > 0
+                                      ? ` (+${formatMinutesCompact(extraMins)})`
+                                      : ` / ${formatMinutesCompact(item.targetMinutes)}`}
+                                  </span>
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 shrink-0 pl-6.5 sm:pl-0">
+                              <button
+                                type="button"
+                                onClick={() => onFocusProject(project.id, item.id)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 bg-white dark:bg-[#141923] hover:bg-teal-50 dark:hover:bg-teal-500/15 border border-slate-200 dark:border-slate-700 text-slate-800 hover:text-teal-800 dark:text-slate-200 dark:hover:text-teal-300 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                              >
+                                <Play className="w-3 h-3 fill-current" />
+                                <span>{isRunningItem ? 'Running' : 'Focus'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onOpenManualLogProject(project.id, item.id)}
+                                className="px-2 py-1 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                              >
+                                + Log
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* On-the-spot Checklist Task Creator */}
+                  {isQuickAdding && (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const clean = quickChecklistTitle.trim();
+                        if (!clean) return;
+                        onAddChecklistItem(project.id, clean, quickChecklistTarget, false);
+                        setQuickChecklistTitle('');
+                        setQuickAddProjectId(null);
+                      }}
+                      className="pl-5.5 flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-1"
+                    >
+                      <input
+                        type="text"
+                        autoFocus
+                        value={quickChecklistTitle}
+                        onChange={(e) => setQuickChecklistTitle(e.target.value)}
+                        placeholder="Task on the spot (e.g. Design product page frontend only)..."
+                        className="flex-1 bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-teal-500"
+                      />
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <select
+                          aria-label="Target minutes"
+                          value={quickChecklistTarget}
+                          onChange={(e) => setQuickChecklistTarget(Number(e.target.value))}
+                          className="bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-1.5 text-xs font-mono tabular-nums text-slate-700 dark:text-slate-300 focus:outline-none cursor-pointer"
+                        >
+                          {PROJECT_TARGET_OPTIONS.map((m) => (
+                            <option key={m} value={m}>
+                              {formatMinutesCompact(m)}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="submit"
+                          disabled={!quickChecklistTitle.trim()}
+                          className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200/80 dark:bg-slate-800 dark:hover:bg-slate-700 disabled:opacity-40 text-slate-800 dark:text-slate-200 text-xs font-medium rounded-lg cursor-pointer whitespace-nowrap"
+                        >
+                          Add
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!quickChecklistTitle.trim()}
+                          onClick={() => {
+                            const clean = quickChecklistTitle.trim();
+                            if (!clean) return;
+                            onAddChecklistItem(project.id, clean, quickChecklistTarget, true);
+                            setQuickChecklistTitle('');
+                            setQuickAddProjectId(null);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-teal-700 hover:bg-teal-600 disabled:opacity-40 text-white text-xs font-medium rounded-lg cursor-pointer whitespace-nowrap"
+                        >
+                          <Play className="w-3 h-3 fill-current" />
+                          <span>Add &amp; Focus</span>
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </section>

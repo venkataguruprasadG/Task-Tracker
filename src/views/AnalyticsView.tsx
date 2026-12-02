@@ -80,22 +80,29 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       return task?.targetMinutes || 60;
     }
     const dailyTotal = tasks
-      .filter((t) => isRecurringTask(t) && !t.archived && !t.paused)
+      .filter((t) => isRecurringTask(t) && !t.archived && !t.paused && !t.flexible)
       .reduce((sum, t) => sum + t.targetMinutes, 0);
     return dailyTotal > 0 ? dailyTotal : 60;
   }, [tasks, taskFilter]);
 
-  // Build line series: one unique colored line per recurring habit (daily or custom) + one shared neutral line for one-time tasks
+  // Build line series: one unique colored line per recurring habit/project + one shared neutral line for one-time tasks
   const graphSeries = useMemo<GraphSeries[]>(() => {
     const startKey = getOffsetDateKey(-(activeDays - 1));
     const list: GraphSeries[] = [];
 
+    const sessionTaskIdsInWindow = new Set(
+      filteredSessions.filter((s) => s.date >= startKey).map((s) => s.taskId)
+    );
+
     const visibleTasks =
       taskFilter === 'all'
-        ? tasks.filter((t) => !t.archived)
+        ? tasks.filter(
+            (t) =>
+              !t.archived || (t.source === 'project' && sessionTaskIdsInWindow.has(t.id))
+          )
         : tasks.filter((t) => t.id === taskFilter);
 
-    const recurringHabits = visibleTasks.filter((t) => isRecurringTask(t));
+    const recurringHabits = visibleTasks.filter((t) => isRecurringTask(t) || t.source === 'project');
     recurringHabits.forEach((task, idx) => {
       list.push({
         key: task.id,
@@ -376,7 +383,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
             Activity Analytics
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-            Compare each daily habit on its own color-coded trajectory line, or inspect any custom day range.
+            Compare each habit, subject, and project on its own color-coded trajectory line, or inspect any custom day range.
           </p>
         </div>
 

@@ -209,6 +209,7 @@ export function isTaskScheduledOnDate(
 ): boolean {
   if (task.archived) return false;
   if (!options?.ignorePaused && task.paused) return false;
+  if (task.flexible) return false;
   if (task.repeat === 'once') return true;
 
   // Timetable class-topic tasks are generated strictly for dates the user marked Attended
@@ -270,6 +271,7 @@ export function getMissedDatesForTask(
     !isRecurringTask(task) ||
     task.archived ||
     task.paused ||
+    task.flexible ||
     task.carryOverMissed === false
   ) {
     return [];
@@ -608,11 +610,20 @@ function normalizeTask(raw: Partial<StudyTask>, fallbackColorIndex: number = 0):
     skippedDates: Array.isArray(raw.skippedDates) ? raw.skippedDates : [],
     createdAt: created,
     archived: raw.archived,
-    source: raw.source === 'timetable' ? 'timetable' : 'manual',
+    source:
+      raw.source === 'timetable'
+        ? 'timetable'
+        : raw.source === 'project'
+        ? 'project'
+        : 'manual',
     courseCode: typeof raw.courseCode === 'string' ? raw.courseCode : undefined,
+    projectId: typeof raw.projectId === 'string' ? raw.projectId : undefined,
+    flexible: Boolean(raw.flexible),
     classTopics:
       raw.classTopics && typeof raw.classTopics === 'object' ? raw.classTopics : undefined,
     scheduledDates: Array.isArray(raw.scheduledDates) ? raw.scheduledDates : undefined,
+    dateModes:
+      raw.dateModes && typeof raw.dateModes === 'object' ? raw.dateModes : undefined,
   };
 }
 
@@ -766,6 +777,7 @@ export function loadActiveTimer(): ActiveTimerState | null {
       taskId: parsed.taskId,
       forDate: parsed.forDate || getDateKey(),
       revisionProblemId: parsed.revisionProblemId,
+      projectChecklistItemId: parsed.projectChecklistItemId,
       mode: parsed.mode === 'target' ? 'target' : 'stopwatch',
       isRunning: Boolean(parsed.isRunning),
       accumulatedSeconds: Number(parsed.accumulatedSeconds) || 0,

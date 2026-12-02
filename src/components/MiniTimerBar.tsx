@@ -1,12 +1,20 @@
 import React from 'react';
 import { Check, Maximize2, Pause, Play, X } from 'lucide-react';
-import { ActiveTimerState, LeetCodeProblem, StudyTask, TimerMode } from '../types/study';
+import {
+  ActiveTimerState,
+  LeetCodeProblem,
+  ProjectChecklistItem,
+  ProjectItem,
+  StudyTask,
+  TimerMode,
+} from '../types/study';
 import { formatClock, formatMinutesCompact } from '../utils/storage';
 
 interface MiniTimerBarProps {
   variant: 'window' | 'floating';
   task: StudyTask | null;
   revisionProblem: LeetCodeProblem | null;
+  projectChecklistItem?: { project: ProjectItem; item: ProjectChecklistItem } | null;
   timer: ActiveTimerState | null;
   elapsedSeconds: number;
   loggedSecondsForSelection: number;
@@ -23,6 +31,7 @@ export const MiniTimerBar: React.FC<MiniTimerBarProps> = ({
   variant,
   task,
   revisionProblem,
+  projectChecklistItem,
   timer,
   elapsedSeconds,
   loggedSecondsForSelection,
@@ -36,7 +45,11 @@ export const MiniTimerBar: React.FC<MiniTimerBarProps> = ({
 }) => {
   const isRunning = Boolean(timer?.isRunning);
   const currentElapsed = timer ? elapsedSeconds : 0;
-  const targetSeconds = (task?.targetMinutes || 45) * 60;
+  const effectiveTargetMinutes =
+    !revisionProblem && projectChecklistItem
+      ? projectChecklistItem.item.targetMinutes
+      : task?.targetMinutes || 45;
+  const targetSeconds = Math.max(60, effectiveTargetMinutes * 60);
   const totalSelectionSeconds = loggedSecondsForSelection + currentElapsed;
   const progressPercent = revisionProblem
     ? 0
@@ -57,6 +70,8 @@ export const MiniTimerBar: React.FC<MiniTimerBarProps> = ({
 
   const label = revisionProblem
     ? `Revise LC #${revisionProblem.problemNumber}${revisionProblem.title ? ` · ${revisionProblem.title}` : ''}`
+    : projectChecklistItem
+    ? `${projectChecklistItem.project.name} · ${projectChecklistItem.item.title}`
     : task?.title || 'Select a study task';
 
   const handleToggle = () => {
@@ -152,7 +167,7 @@ export const MiniTimerBar: React.FC<MiniTimerBarProps> = ({
             </div>
             <div className="flex items-center justify-between text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
               <span>{formatMinutesCompact(totalSelectionSeconds / 60)} logged</span>
-              <span>Target {formatMinutesCompact(task.targetMinutes)}</span>
+              <span>Target {formatMinutesCompact(effectiveTargetMinutes)}</span>
             </div>
           </div>
         )}

@@ -4,7 +4,14 @@ export type CustomRepeatMode = 'interval' | 'weekdays';
 
 export type TimerMode = 'stopwatch' | 'target';
 
-export type ViewTab = 'today' | 'calendar' | 'timetable' | 'revisions' | 'analytics' | 'history';
+export type ViewTab =
+  | 'today'
+  | 'calendar'
+  | 'projects'
+  | 'timetable'
+  | 'revisions'
+  | 'analytics'
+  | 'history';
 
 export type LeetCodeDifficulty = 'Easy' | 'Medium' | 'Hard';
 
@@ -26,8 +33,10 @@ export interface StudyTask {
   skippedDates: string[]; // YYYY-MM-DD dates explicitly skipped/dismissed
   createdAt: string;
   archived?: boolean;
-  source?: 'manual' | 'timetable'; // 'timetable' when auto-generated from Sem II timetable
+  source?: 'manual' | 'timetable' | 'project'; // 'timetable' for Sem II subjects, 'project' for individual project workspaces
   courseCode?: string; // e.g. '26CS632' for timetable subjects
+  projectId?: string; // Links to ProjectItem.id when source === 'project'
+  flexible?: boolean; // True for flexible anytime projects (never creates missed/overdue days)
   classTopics?: Record<string, string>; // YYYY-MM-DD -> topic taught in class (or notes/topics revised) on that day
   scheduledDates?: string[]; // Explicit YYYY-MM-DD dates generated when user marks a class Attended, Missed, or Cancelled
   dateModes?: Record<string, TimetableTaskDateMode>; // YYYY-MM-DD -> 'learn' (attended), 'catchup' (missed), or 'revise' (cancelled)
@@ -155,6 +164,7 @@ export interface StudySession {
   date: string; // YYYY-MM-DD when the study actually happened (for honest daily analytics)
   forDate?: string; // YYYY-MM-DD obligation date if catching up a missed day (defaults to date)
   revisionProblemId?: string; // Set if session was a LeetCode spaced-repetition revision
+  projectChecklistItemId?: string; // Set if session was focused on a specific project checklist task
   durationSeconds: number;
   note?: string;
   loggedAt: string; // ISO timestamp
@@ -164,10 +174,40 @@ export interface ActiveTimerState {
   taskId: string;
   forDate: string; // YYYY-MM-DD obligation date being worked on (today or a missed previous day)
   revisionProblemId?: string; // Optional LeetCode problem ID when timing a revision
+  projectChecklistItemId?: string; // Optional ProjectChecklistItem.id when timing a project checklist task
   mode: TimerMode;
   isRunning: boolean;
   accumulatedSeconds: number;
   startedAt: number | null; // epoch ms when last resumed
+}
+
+export type ProjectScheduleType = 'flexible' | 'daily' | 'custom';
+export type ProjectStatus = 'active' | 'paused' | 'completed';
+
+export interface ProjectChecklistItem {
+  id: string;
+  title: string;
+  targetMinutes: number; // Flexible target (e.g. 30m) — can extend beyond target with notification
+  completed: boolean;
+  completedDate?: string; // YYYY-MM-DD
+  createdAt: string;
+}
+
+export interface ProjectItem {
+  id: string;
+  name: string; // Unique project label (e.g. "Product Storefront", "ML Recommender")
+  description?: string;
+  color: string; // Unique hex color per project
+  scheduleType: ProjectScheduleType;
+  customRepeatMode?: CustomRepeatMode; // 'interval' (e.g. once in 2 days) or 'weekdays'
+  intervalDays?: number; // Default 2 when customRepeatMode === 'interval'
+  daysOfWeek?: number[]; // 0=Sun..6=Sat when customRepeatMode === 'weekdays'
+  carryOverMissed?: boolean; // Optional for daily/custom; always false for flexible
+  defaultTargetMinutes: number; // Default focus target per session (e.g. 30, 45, 60)
+  status: ProjectStatus;
+  startDate: string; // YYYY-MM-DD
+  checklist: ProjectChecklistItem[]; // Completely optional focusable checklist tasks
+  createdAt: string;
 }
 
 export interface LeetCodeReviewRecord {

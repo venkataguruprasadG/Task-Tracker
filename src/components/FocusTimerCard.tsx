@@ -1,6 +1,13 @@
 import React, { useState } from 'react';
 import { Check, Pause, PictureInPicture2, Play, Plus, RotateCcw } from 'lucide-react';
-import { ActiveTimerState, LeetCodeProblem, StudyTask, TimerMode } from '../types/study';
+import {
+  ActiveTimerState,
+  LeetCodeProblem,
+  ProjectChecklistItem,
+  ProjectItem,
+  StudyTask,
+  TimerMode,
+} from '../types/study';
 import {
   formatClock,
   formatDueFromLabel,
@@ -15,19 +22,26 @@ interface FocusTimerCardProps {
   selectedTaskId: string;
   selectedForDate: string;
   activeRevisionProblem: LeetCodeProblem | null;
+  activeProjectChecklistItem: { project: ProjectItem; item: ProjectChecklistItem } | null;
   onSelectTask: (taskId: string, forDate?: string) => void;
   onClearRevisionFocus: () => void;
+  onClearProjectChecklistFocus: () => void;
   timer: ActiveTimerState | null;
   elapsedSeconds: number;
   loggedSecondsForSelection: number;
   timerMode: TimerMode;
   onChangeMode: (mode: TimerMode) => void;
-  onStart: (taskId: string, forDate: string, revisionProblemId?: string) => void;
+  onStart: (
+    taskId: string,
+    forDate: string,
+    revisionProblemId?: string,
+    projectChecklistItemId?: string
+  ) => void;
   onPause: () => void;
   onResume: () => void;
   onReset: () => void;
   onFinishAndSave: (note: string, revisionOutcome?: 'solo' | 'assisted') => void;
-  onOpenManualLog: (taskId: string, forDate?: string) => void;
+  onOpenManualLog: (taskId: string, forDate?: string, projectChecklistItemId?: string) => void;
   onEnterMiniMode: () => void;
   isElectron: boolean;
   overflowBannerText?: string | null;
@@ -38,8 +52,10 @@ export const FocusTimerCard: React.FC<FocusTimerCardProps> = ({
   selectedTaskId,
   selectedForDate,
   activeRevisionProblem,
+  activeProjectChecklistItem,
   onSelectTask,
   onClearRevisionFocus,
+  onClearProjectChecklistFocus,
   timer,
   elapsedSeconds,
   loggedSecondsForSelection,
@@ -61,20 +77,26 @@ export const FocusTimerCard: React.FC<FocusTimerCardProps> = ({
   const todayKey = getDateKey();
   const activeTask = tasks.find((t) => t.id === selectedTaskId) || tasks[0] || null;
   const effectiveForDate = selectedForDate || todayKey;
-  const isCatchUp = !activeRevisionProblem && effectiveForDate < todayKey;
   const isRevision = Boolean(activeRevisionProblem);
+  const isChecklistFocus = !isRevision && Boolean(activeProjectChecklistItem);
+  const isCatchUp = !isRevision && !isChecklistFocus && effectiveForDate < todayKey;
 
   const isThisSelectionActive =
     timer !== null &&
     activeTask !== null &&
     timer.taskId === activeTask.id &&
     timer.forDate === effectiveForDate &&
-    (timer.revisionProblemId || undefined) === (activeRevisionProblem?.id || undefined);
+    (timer.revisionProblemId || undefined) === (activeRevisionProblem?.id || undefined) &&
+    (timer.projectChecklistItemId || undefined) ===
+      (activeProjectChecklistItem?.item.id || undefined);
 
   const isRunning = isThisSelectionActive && timer.isRunning;
   const currentElapsed = isThisSelectionActive ? elapsedSeconds : 0;
 
-  const targetSeconds = (activeTask?.targetMinutes || 45) * 60;
+  const effectiveTargetMinutes = isChecklistFocus
+    ? activeProjectChecklistItem!.item.targetMinutes
+    : activeTask?.targetMinutes || 45;
+  const targetSeconds = Math.max(60, effectiveTargetMinutes * 60);
   const totalSelectionSeconds = loggedSecondsForSelection + currentElapsed;
   const progressPercent = Math.min(100, Math.round((totalSelectionSeconds / targetSeconds) * 100));
   const extraMinutes =
@@ -86,7 +108,7 @@ export const FocusTimerCard: React.FC<FocusTimerCardProps> = ({
   let isOvertime = false;
   let modeSubtitle = isRevision
     ? 'Revise and solve completely on your own — no AI or hints'
-    : 'Counts up freely — extend as long as you want';
+    : 'Counts up freely — notifies at target and keeps counting extra time';
 
   if (timerMode === 'target') {
     const remaining = targetSeconds - totalSelectionSeconds;
@@ -96,7 +118,7 @@ export const FocusTimerCard: React.FC<FocusTimerCardProps> = ({
     } else {
       isOvertime = true;
       mainDisplay = `+${formatClock(Math.abs(remaining))}`;
-      modeSubtitle = 'Target reached — counting extra study time';
+      modeSubtitle = 'Target reached — counting extra time';
     }
   }
 
@@ -104,7 +126,12 @@ export const FocusTimerCard: React.FC<FocusTimerCardProps> = ({
     if (!activeTask) return;
     setShowSaveNote(false);
     if (!isThisSelectionActive) {
-      onStart(activeTask.id, effectiveForDate, activeRevisionProblem?.id);
+      onStart(
+        activeTask.id,
+        effectiveForDate,
+        activeRevisionProblem?.id,
+        activeProjectChecklistItem?.item.id
+      );
     } else if (isRunning) {
       onPause();
     } else {
@@ -175,6 +202,44 @@ export const FocusTimerCard: React.FC<FocusTimerCardProps> = ({
               <div className="text-base font-semibold text-slate-900 dark:text-slate-100">
                 LC #{activeRevisionProblem.problemNumber}
                 {activeRevisionProblem.title ? ` · ${activeRevisionProblem.title}` : ''}
+              </div>
+            </div>
+          ) : isChecklistFocus && activeProjectChecklistItem ? (
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 flex-wrap text-xs">
+                <span
+                  className="w-2.5 h-2.5 rounded-full shrink-0"
+                  style={{ backgroundColor: activeProjectChecklistItem.project.color }}
+                />
+                <span
+                  className="font-semibold"
+                  style={{ color: activeProjectChecklistItem.project.color }}
+                >
+                  {activeProjectChecklistItem.project.name}
+                </span>
+                <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                  ·
+                </span>
+                <span className="text-slate-500 dark:text-slate-400">
+                  Project Checklist Task
+                </span>
+                {!isRunning && (
+                  <>
+                    <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                      ·
+                    </span>
+                    <button
+                      type="button"
+                      onClick={onClearProjectChecklistFocus}
+                      className="text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 underline cursor-pointer"
+                    >
+                      Switch task
+                    </button>
+                  </>
+                )}
+              </div>
+              <div className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                {activeProjectChecklistItem.item.title}
               </div>
             </div>
           ) : (
@@ -454,7 +519,9 @@ export const FocusTimerCard: React.FC<FocusTimerCardProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex items-center gap-2 text-slate-600 dark:text-slate-400 flex-wrap">
               <span>
-                {isCatchUp
+                {isChecklistFocus && activeProjectChecklistItem
+                  ? `Progress on ${activeProjectChecklistItem.item.title}`
+                  : isCatchUp
                   ? `${formatReadableDate(effectiveForDate)} carryover on ${activeTask.title}`
                   : `Today’s progress on ${activeTask.title}`}
               </span>
@@ -463,7 +530,7 @@ export const FocusTimerCard: React.FC<FocusTimerCardProps> = ({
               </span>
               <span className="font-mono tabular-nums font-medium text-slate-900 dark:text-slate-100">
                 {formatMinutesCompact(totalSelectionSeconds / 60)} /{' '}
-                {formatMinutesCompact(activeTask.targetMinutes)}
+                {formatMinutesCompact(effectiveTargetMinutes)}
               </span>
               {extraMinutes > 0 && (
                 <>
@@ -479,7 +546,13 @@ export const FocusTimerCard: React.FC<FocusTimerCardProps> = ({
 
             <button
               type="button"
-              onClick={() => onOpenManualLog(activeTask.id, effectiveForDate)}
+              onClick={() =>
+                onOpenManualLog(
+                  activeTask.id,
+                  effectiveForDate,
+                  activeProjectChecklistItem?.item.id
+                )
+              }
               className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 dark:text-teal-400 hover:underline cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
@@ -494,7 +567,12 @@ export const FocusTimerCard: React.FC<FocusTimerCardProps> = ({
                   ? 'bg-amber-500 dark:bg-amber-400'
                   : 'bg-teal-600 dark:bg-teal-500'
               }`}
-              style={{ width: `${progressPercent}%` }}
+              style={{
+                width: `${progressPercent}%`,
+                ...(isChecklistFocus && activeProjectChecklistItem
+                  ? { backgroundColor: activeProjectChecklistItem.project.color }
+                  : {}),
+              }}
             />
           </div>
 

@@ -10,6 +10,7 @@ import {
   ChevronRight,
   Circle,
   Clock,
+  FolderKanban,
   Play,
   Repeat,
   RotateCcw,
@@ -18,6 +19,7 @@ import {
   AttendanceRecord,
   AttendanceStatus,
   LeetCodeProblem,
+  ProjectItem,
   StudySession,
   StudyTask,
   TimetableConfig,
@@ -43,9 +45,15 @@ import {
   getEffectiveSlotsForDate,
   getMatchingCancellationRange,
 } from '../utils/timetable';
+import {
+  formatProjectScheduleLabel,
+  getProjectTaskId,
+  isProjectScheduledOnDate,
+} from '../utils/projects';
 
 interface CalendarViewProps {
   tasks: StudyTask[];
+  projects: ProjectItem[];
   sessions: StudySession[];
   leetcodeProblems: LeetCodeProblem[];
   timetable: TimetableConfig;
@@ -65,6 +73,7 @@ interface CalendarViewProps {
   ) => void;
   onToggleCompleteDate: (taskId: string, dateKey: string) => void;
   onFocusTaskOnDate: (taskId: string, dateKey: string) => void;
+  onFocusProject: (projectId: string, checklistItemId?: string) => void;
   onSelectRevisionProblem: (problem: LeetCodeProblem) => void;
   onOpenManualLog: (taskId: string, forDate?: string) => void;
   onUpdateClassTopic: (taskId: string, dateKey: string, topic: string) => void;
@@ -122,6 +131,7 @@ function formatRelativeDayTag(dateKey: string, todayKey: string): string {
 
 export const CalendarView: React.FC<CalendarViewProps> = ({
   tasks,
+  projects,
   sessions,
   leetcodeProblems,
   timetable,
@@ -132,6 +142,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   onMarkAllDayStatus,
   onToggleCompleteDate,
   onFocusTaskOnDate,
+  onFocusProject,
   onSelectRevisionProblem,
   onOpenManualLog,
   onUpdateClassTopic,
@@ -356,10 +367,26 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       (t) =>
         !t.archived &&
         t.source !== 'timetable' &&
+        t.source !== 'project' &&
         isRecurringTask(t) &&
         isTaskScheduledOnDate(t, selectedDate)
     );
   }, [tasks, selectedDate]);
+
+  // Projects scheduled on selectedDate or worked on selectedDate
+  const selectedDayProjects = useMemo(() => {
+    const workedTaskIds = new Set<string>();
+    for (const s of sessions) {
+      if (s.date === selectedDate || s.forDate === selectedDate) {
+        workedTaskIds.add(s.taskId);
+      }
+    }
+    return projects.filter((p) => {
+      const projTaskId = getProjectTaskId(p.id);
+      if (workedTaskIds.has(projTaskId)) return true;
+      return p.status === 'active' && isProjectScheduledOnDate(p, selectedDate);
+    });
+  }, [projects, sessions, selectedDate]);
 
   // One-time tasks relevant to selectedDate (completed on selectedDate, or open when viewing today)
   const selectedDayOneTimeTasks = useMemo(() => {
@@ -419,6 +446,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   const totalTasksOnSelectedDate =
     selectedDayClassTasks.length +
     selectedDayManualHabits.length +
+    selectedDayProjects.length +
     selectedDayOneTimeTasks.length +
     selectedDayRevisions.length;
 
@@ -1274,6 +1302,74 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                           <button
                             type="button"
                             onClick={() => onOpenManualLog(task.id, selectedDate)}
+                            className="px-2 py-1 text-xs font-medium text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+                          >
+                            + Log
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+
+                {/* 2b. Projects Scheduled or Worked on Selected Date */}
+                {selectedDayProjects.map((project) => {
+                  const projTaskId = getProjectTaskId(project.id);
+                  const loggedSecs = sessions
+                    .filter(
+                      (s) =>
+                        s.taskId === projTaskId &&
+                        (s.date === selectedDate || s.forDate === selectedDate)
+                    )
+                    .reduce((sum, s) => sum + s.durationSeconds, 0);
+
+                  return (
+                    <div
+                      key={project.id}
+                      className="px-5 py-3 flex items-start justify-between gap-3"
+                    >
+                      <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                        <FolderKanban
+                          className="w-4 h-4 mt-0.5 shrink-0"
+                          style={{ color: project.color }}
+                        />
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span
+                              className="w-2 h-2 rounded-full shrink-0"
+                              style={{ backgroundColor: project.color }}
+                            />
+                            <span className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                              {project.name}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 flex-wrap">
+                            <span>Project · {formatProjectScheduleLabel(project)}</span>
+                            <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                              ·
+                            </span>
+                            <span className="font-mono tabular-nums">
+                              {loggedSecs > 0
+                                ? `${formatSecondsHuman(loggedSecs)} logged`
+                                : `Target ${formatMinutesCompact(project.defaultTargetMinutes)}`}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {!isSelectedFuture && (
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => onFocusProject(project.id)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 bg-slate-100 hover:bg-teal-50 dark:bg-slate-800 dark:hover:bg-teal-500/15 text-slate-700 hover:text-teal-800 dark:text-slate-200 dark:hover:text-teal-300 text-xs font-medium rounded-lg transition-colors cursor-pointer"
+                          >
+                            <Play className="w-3 h-3 fill-current" />
+                            <span>Focus</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onOpenManualLog(projTaskId, selectedDate)}
                             className="px-2 py-1 text-xs font-medium text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
                           >
                             + Log

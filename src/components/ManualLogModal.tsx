@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { X } from 'lucide-react';
-import { StudyTask } from '../types/study';
+import { ProjectChecklistItem, StudyTask } from '../types/study';
 import { formatDueFromLabel, getDateKey } from '../utils/storage';
 
 interface ManualLogModalProps {
@@ -8,6 +8,7 @@ interface ManualLogModalProps {
   tasks: StudyTask[];
   defaultTaskId: string;
   defaultForDate?: string;
+  defaultChecklistItem?: { projectName: string; item: ProjectChecklistItem } | null;
   onClose: () => void;
   onLog: (data: {
     taskId: string;
@@ -15,6 +16,7 @@ interface ManualLogModalProps {
     date: string;
     forDate: string;
     note: string;
+    projectChecklistItemId?: string;
   }) => void;
 }
 
@@ -25,6 +27,7 @@ export const ManualLogModal: React.FC<ManualLogModalProps> = ({
   tasks,
   defaultTaskId,
   defaultForDate,
+  defaultChecklistItem,
   onClose,
   onLog,
 }) => {
@@ -41,11 +44,13 @@ export const ManualLogModal: React.FC<ManualLogModalProps> = ({
     if (isOpen) {
       const targetTask = tasks.find((t) => t.id === defaultTaskId) || tasks[0];
       setTaskId(targetTask?.id || '');
-      setMinutes(targetTask?.targetMinutes || 30);
+      setMinutes(
+        defaultChecklistItem?.item.targetMinutes || targetTask?.targetMinutes || 30
+      );
       setDate(todayKey);
       setNote('');
     }
-  }, [isOpen, defaultTaskId, tasks, todayKey]);
+  }, [isOpen, defaultTaskId, defaultChecklistItem, tasks, todayKey]);
 
   if (!isOpen) return null;
 
@@ -58,6 +63,7 @@ export const ManualLogModal: React.FC<ManualLogModalProps> = ({
       date,
       forDate: defaultForDate || date,
       note: note.trim(),
+      projectChecklistItemId: defaultChecklistItem?.item.id,
     });
     onClose();
   };
@@ -74,13 +80,17 @@ export const ManualLogModal: React.FC<ManualLogModalProps> = ({
         <div className="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              Log Study Session
+              {defaultChecklistItem ? 'Log Project Checklist Session' : 'Log Study Session'}
             </h2>
-            {isCatchUp && (
+            {defaultChecklistItem ? (
+              <p className="text-xs text-teal-700 dark:text-teal-400 mt-0.5">
+                {defaultChecklistItem.projectName} · {defaultChecklistItem.item.title}
+              </p>
+            ) : isCatchUp ? (
               <p className="text-xs text-amber-600 dark:text-amber-400 mt-0.5">
                 Completing carryover · {formatDueFromLabel(effectiveForDate, todayKey)}
               </p>
-            )}
+            ) : null}
           </div>
           <button
             type="button"
@@ -98,13 +108,13 @@ export const ManualLogModal: React.FC<ManualLogModalProps> = ({
               htmlFor="manual-task"
               className="block text-xs font-medium text-slate-700 dark:text-slate-300"
             >
-              Task
+              {defaultChecklistItem ? 'Project' : 'Task'}
             </label>
             <select
               id="manual-task"
               value={taskId}
               onChange={(e) => setTaskId(e.target.value)}
-              disabled={isCatchUp}
+              disabled={isCatchUp || Boolean(defaultChecklistItem)}
               className="w-full bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-lg px-3.5 py-2.5 text-sm text-slate-900 dark:text-slate-100 focus:outline-none disabled:opacity-70"
             >
               {tasks.map((t) => (

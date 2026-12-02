@@ -8,6 +8,10 @@ import {
   CustomRepeatMode,
   LeetCodeDifficulty,
   LeetCodeProblem,
+  ProjectChecklistItem,
+  ProjectItem,
+  ProjectScheduleType,
+  ProjectStatus,
   ReminderSettings,
   RepeatType,
   StudySession,
@@ -50,12 +54,14 @@ import {
 import { playTargetCompleteChime, sendDesktopNotification } from './utils/sound';
 import { TopNav } from './components/TopNav';
 import { TaskModal } from './components/TaskModal';
+import { ProjectModal } from './components/ProjectModal';
 import { ManualLogModal } from './components/ManualLogModal';
 import { LeetCodeLogModal } from './components/LeetCodeLogModal';
 import { ReminderSettingsModal } from './components/ReminderSettingsModal';
 import { MiniTimerBar } from './components/MiniTimerBar';
 import { TodayView } from './views/TodayView';
 import { CalendarView } from './views/CalendarView';
+import { ProjectsView } from './views/ProjectsView';
 import { TimetableView } from './views/TimetableView';
 import { RevisionsView } from './views/RevisionsView';
 import { AnalyticsView } from './views/AnalyticsView';
@@ -71,18 +77,27 @@ import {
   saveTimetableConfig,
   syncTimetableTasks,
 } from './utils/timetable';
+import {
+  getProjectTaskId,
+  loadProjects,
+  saveProjects,
+  syncProjectTasks,
+} from './utils/projects';
 
 export default function App() {
   const [timetable, setTimetable] = useState<TimetableConfig>(() => loadTimetableConfig());
   const [attendanceRecords, setAttendanceRecords] = useState<AttendanceRecord[]>(() =>
     loadAttendanceRecords()
   );
+  const [projects, setProjects] = useState<ProjectItem[]>(() => loadProjects());
   const [tasks, setTasks] = useState<StudyTask[]>(() => {
     const initialTimetable = loadTimetableConfig();
     const initialAttendance = loadAttendanceRecords();
+    const initialProjects = loadProjects();
     const todayKey = getDateKey();
     const effective = getEffectiveAttendanceRecords(initialAttendance, initialTimetable, todayKey);
-    return syncTimetableTasks(loadTasks(), initialTimetable, effective, todayKey);
+    const syncedTimetable = syncTimetableTasks(loadTasks(), initialTimetable, effective, todayKey);
+    return syncProjectTasks(syncedTimetable, initialProjects);
   });
   const [sessions, setSessions] = useState<StudySession[]>(() => loadSessions());
   const [leetcodeProblems, setLeetcodeProblems] = useState<LeetCodeProblem[]>(() =>
@@ -112,12 +127,21 @@ export default function App() {
     return savedTimer?.revisionProblemId || null;
   });
 
+  const [selectedChecklistItemId, setSelectedChecklistItemId] = useState<string | null>(() => {
+    const savedTimer = loadActiveTimer();
+    return savedTimer?.projectChecklistItemId || null;
+  });
+
   const [taskModalOpen, setTaskModalOpen] = useState(false);
   const [editingTask, setEditingTask] = useState<StudyTask | null>(null);
+
+  const [projectModalOpen, setProjectModalOpen] = useState(false);
+  const [editingProject, setEditingProject] = useState<ProjectItem | null>(null);
 
   const [manualLogOpen, setManualLogOpen] = useState(false);
   const [manualLogTaskId, setManualLogTaskId] = useState('');
   const [manualLogForDate, setManualLogForDate] = useState<string | undefined>(undefined);
+  const [manualLogChecklistItemId, setManualLogChecklistItemId] = useState<string | null>(null);
 
   // LeetCode Problem Number prompt (opens when completing a LeetCode task or clicking Add Problem #)
   const [lcModalOpen, setLcModalOpen] = useState(false);
@@ -190,6 +214,10 @@ export default function App() {
     saveAttendanceRecords(attendanceRecords);
   }, [attendanceRecords]);
 
+  useEffect(() => {
+    saveProjects(projects);
+  }, [projects]);
+
   // Keep selectedTaskId valid
   useEffect(() => {
     if (!tasks.some((t) => t.id === selectedTaskId)) {
@@ -215,6 +243,22 @@ export default function App() {
     [leetcodeProblems, selectedRevisionProblemId]
   );
 
+  const findProjectChecklistItem = (
+    itemId: string | null | undefined
+  ): { project: ProjectItem; item: ProjectChecklistItem } | null => {
+    if (!itemId) return null;
+    for (const project of projects) {
+      const item = project.checklist.find((c) => c.id === itemId);
+      if (item) return { project, item };
+    }
+    return null;
+  };
+
+  const activeProjectChecklistItem = useMemo(
+    () => (activeRevisionProblem ? null : findProjectChecklistItem(selectedChecklistItemId)),
+    [projects, selectedChecklistItemId, activeRevisionProblem]
+  );
+
   const currentTodayKey = getDateKey();
   const effectiveAttendanceRecords = useMemo(
     () => getEffectiveAttendanceRecords(attendanceRecords, timetable, currentTodayKey),
@@ -232,6 +276,11 @@ export default function App() {
       if (timer.revisionProblemId) {
         const revProb = leetcodeProblems.find((p) => p.id === timer.revisionProblemId);
         document.title = `${formatClock(elapsedSeconds)} · Revise LC #${revProb?.problemNumber || ''}`;
+      } else if (timer.projectChecklistItemId) {
+        const found = findProjectChecklistItem(timer.projectChecklistItemId);
+        document.title = found
+          ? `${formatClock(elapsedSeconds)} · ${found.project.name} · ${found.item.title}`
+          : `${formatClock(elapsedSeconds)} · Daily Study`;
       } else {
         const activeTask = tasks.find((t) => t.id === timer.taskId);
         document.title = `${formatClock(elapsedSeconds)} · ${activeTask?.title || 'Daily Study'}`;
@@ -239,7 +288,16 @@ export default function App() {
     } else {
       document.title = 'Daily Study — Academic Task Tracker';
     }
-  }, [timer?.isRunning, timer?.taskId, timer?.revisionProblemId, elapsedSeconds, tasks, leetcodeProblems]);
+  }, [
+    timer?.isRunning,
+    timer?.taskId,
+    timer?.revisionProblemId,
+    timer?.projectChecklistItemId,
+    elapsedSeconds,
+    tasks,
+    projects,
+    leetcodeProblems,
+  ]);
 
   // Re-show floating bar when switching tabs with an active timer
   useEffect(() => {
@@ -248,16 +306,30 @@ export default function App() {
 
   // Target completion sound chime & desktop notification (fires once when crossing target)
   const loggedSecondsForActiveSelection = useMemo(() => {
+    if (timer?.revisionProblemId || activeRevisionProblem) return 0;
+    const activeChecklistId =
+      timer?.projectChecklistItemId || (!timer ? selectedChecklistItemId : null);
+    if (activeChecklistId) {
+      return sessions
+        .filter((s) => s.projectChecklistItemId === activeChecklistId)
+        .reduce((sum, s) => sum + s.durationSeconds, 0);
+    }
     const activeId = timer?.taskId || selectedTaskId;
     const activeDate = timer?.forDate || selectedForDate || getDateKey();
-    if (timer?.revisionProblemId || activeRevisionProblem) return 0;
     return sessions
       .filter(
         (s) =>
           !s.revisionProblemId && s.taskId === activeId && (s.forDate || s.date) === activeDate
       )
       .reduce((sum, s) => sum + s.durationSeconds, 0);
-  }, [sessions, timer, selectedTaskId, selectedForDate, activeRevisionProblem]);
+  }, [
+    sessions,
+    timer,
+    selectedTaskId,
+    selectedForDate,
+    activeRevisionProblem,
+    selectedChecklistItemId,
+  ]);
 
   useEffect(() => {
     if (!timer?.isRunning || timer.revisionProblemId) {
@@ -265,12 +337,26 @@ export default function App() {
       return;
     }
 
-    const activeTask = tasks.find((t) => t.id === timer.taskId);
-    if (!activeTask) return;
+    let targetMinutes = 0;
+    let label = '';
+    let key = '';
 
-    const targetSeconds = activeTask.targetMinutes * 60;
+    if (timer.projectChecklistItemId) {
+      const found = findProjectChecklistItem(timer.projectChecklistItemId);
+      if (!found) return;
+      targetMinutes = found.item.targetMinutes;
+      label = `${found.project.name} · ${found.item.title}`;
+      key = `chk__${found.item.id}`;
+    } else {
+      const activeTask = tasks.find((t) => t.id === timer.taskId);
+      if (!activeTask) return;
+      targetMinutes = activeTask.targetMinutes;
+      label = activeTask.title;
+      key = `${timer.taskId}__${timer.forDate}`;
+    }
+
+    const targetSeconds = Math.max(60, targetMinutes * 60);
     const currentTotal = loggedSecondsForActiveSelection + elapsedSeconds;
-    const key = `${timer.taskId}__${timer.forDate}`;
 
     if (
       prevTotalSecondsRef.current > 0 &&
@@ -282,11 +368,11 @@ export default function App() {
       if (reminderSettings.soundEnabled) {
         playTargetCompleteChime();
       }
-      const msg = `${activeTask.title} hit its ${activeTask.targetMinutes}m target — keep going for extra time or save whenever ready.`;
+      const msg = `${label} hit its ${targetMinutes}m target — keep going for extra time or save whenever ready.`;
       if (reminderSettings.notificationsEnabled) {
         sendDesktopNotification('Target Reached · Daily Study', msg);
       }
-      showToast(`Target reached · ${activeTask.title}`, 'Timer continues counting extra study time.');
+      showToast(`Target reached · ${label}`, 'Timer continues counting extra study time.');
     }
 
     prevTotalSecondsRef.current = currentTotal;
@@ -295,9 +381,11 @@ export default function App() {
     timer?.taskId,
     timer?.forDate,
     timer?.revisionProblemId,
+    timer?.projectChecklistItemId,
     elapsedSeconds,
     loggedSecondsForActiveSelection,
     tasks,
+    projects,
     reminderSettings.soundEnabled,
     reminderSettings.notificationsEnabled,
   ]);
@@ -459,7 +547,8 @@ export default function App() {
     studyDateKey: string,
     forDateKey: string,
     note?: string,
-    revisionProblemId?: string
+    revisionProblemId?: string,
+    projectChecklistItemId?: string
   ) => {
     const task = tasks.find((t) => t.id === taskId);
     if (!task || durationSeconds <= 0) return;
@@ -483,6 +572,68 @@ export default function App() {
       };
       setSessions((prev) => [newSession, ...prev]);
       return;
+    }
+
+    // Optional project checklist task session: logs under project's label & color and tracks checklist progress
+    if (projectChecklistItemId) {
+      const found = findProjectChecklistItem(projectChecklistItemId);
+      if (found) {
+        const { project, item } = found;
+        const newSession: StudySession = {
+          id: generateId(),
+          taskId: task.id,
+          taskTitle: `${project.name} · ${item.title}`,
+          category: project.name,
+          date: studyDateKey,
+          projectChecklistItemId: item.id,
+          durationSeconds,
+          note: note || undefined,
+          loggedAt: new Date().toISOString(),
+        };
+        setSessions((prev) => [newSession, ...prev]);
+
+        const priorChecklistSecs = sessions
+          .filter((s) => s.projectChecklistItemId === item.id)
+          .reduce((sum, s) => sum + s.durationSeconds, 0);
+        const totalChecklistSecs = priorChecklistSecs + durationSeconds;
+
+        if (!item.completed && totalChecklistSecs >= item.targetMinutes * 60) {
+          setProjects((prev) =>
+            prev.map((p) =>
+              p.id !== project.id
+                ? p
+                : {
+                    ...p,
+                    checklist: p.checklist.map((c) =>
+                      c.id === item.id
+                        ? { ...c, completed: true, completedDate: studyDateKey }
+                        : c
+                    ),
+                  }
+            )
+          );
+          showToast(
+            `Checklist done · ${item.title}`,
+            `${project.name} · ${formatSecondsHuman(totalChecklistSecs)} logged`
+          );
+        }
+
+        // Also credit scheduled non-flexible project completion for that day if project target met
+        if (!task.flexible && isTaskScheduledOnDate(task, forDateKey)) {
+          const priorProjDaySecs = sessions
+            .filter(
+              (s) =>
+                !s.revisionProblemId &&
+                s.taskId === task.id &&
+                (s.forDate || s.date) === forDateKey
+            )
+            .reduce((sum, s) => sum + s.durationSeconds, 0);
+          if (priorProjDaySecs + durationSeconds >= task.targetMinutes * 60) {
+            markTaskDateComplete(task.id, forDateKey);
+          }
+        }
+        return;
+      }
     }
 
     // Waterfall allocation: fill primary day up to target -> spill extra into remaining due days -> leftover back to primary
@@ -578,6 +729,7 @@ export default function App() {
 
   const handleSelectTask = (taskId: string, forDate?: string) => {
     setSelectedRevisionProblemId(null);
+    setSelectedChecklistItemId(null);
     setSelectedTaskId(taskId);
     setSelectedForDate(forDate || getDateKey());
   };
@@ -586,23 +738,31 @@ export default function App() {
     const lcTask = tasks.find((t) => isLeetCodeTask(t)) || tasks[0];
     if (!lcTask) return;
     setSelectedRevisionProblemId(problem.id);
+    setSelectedChecklistItemId(null);
     setSelectedTaskId(lcTask.id);
     setSelectedForDate(getDateKey());
     setActiveTab('today');
     handleStartTimer(lcTask.id, getDateKey(), problem.id);
   };
 
-  const handleStartTimer = (taskId: string, forDate: string, revisionProblemId?: string) => {
+  const handleStartTimer = (
+    taskId: string,
+    forDate: string,
+    revisionProblemId?: string,
+    projectChecklistItemId?: string
+  ) => {
     setSelectedTaskId(taskId);
     setSelectedForDate(forDate);
     setSelectedRevisionProblemId(revisionProblemId || null);
+    setSelectedChecklistItemId(revisionProblemId ? null : projectChecklistItemId || null);
     const now = Date.now();
 
     if (
       timer &&
       (timer.taskId !== taskId ||
         timer.forDate !== forDate ||
-        (timer.revisionProblemId || undefined) !== (revisionProblemId || undefined))
+        (timer.revisionProblemId || undefined) !== (revisionProblemId || undefined) ||
+        (timer.projectChecklistItemId || undefined) !== (projectChecklistItemId || undefined))
     ) {
       const prevElapsed = getElapsedTimerSeconds(timer, now);
       if (prevElapsed >= 10) {
@@ -612,7 +772,8 @@ export default function App() {
           getDateKey(),
           timer.forDate,
           undefined,
-          timer.revisionProblemId
+          timer.revisionProblemId,
+          timer.projectChecklistItemId
         );
       }
     }
@@ -621,12 +782,14 @@ export default function App() {
       timer &&
       timer.taskId === taskId &&
       timer.forDate === forDate &&
-      (timer.revisionProblemId || undefined) === (revisionProblemId || undefined);
+      (timer.revisionProblemId || undefined) === (revisionProblemId || undefined) &&
+      (timer.projectChecklistItemId || undefined) === (projectChecklistItemId || undefined);
 
     setTimer({
       taskId,
       forDate,
       revisionProblemId,
+      projectChecklistItemId: revisionProblemId ? undefined : projectChecklistItemId,
       mode: timerMode,
       isRunning: true,
       accumulatedSeconds: isSameSelection ? getElapsedTimerSeconds(timer, now) : 0,
@@ -668,6 +831,7 @@ export default function App() {
     const finalSeconds = getElapsedTimerSeconds(timer, Date.now());
     const finishedForDate = timer.forDate;
     const finishedRevisionId = timer.revisionProblemId;
+    const finishedChecklistId = timer.projectChecklistItemId;
     const todayKey = getDateKey();
 
     if (finalSeconds > 0) {
@@ -677,7 +841,8 @@ export default function App() {
         todayKey,
         finishedForDate,
         note,
-        finishedRevisionId
+        finishedRevisionId,
+        finishedChecklistId
       );
     }
 
@@ -1253,10 +1418,210 @@ export default function App() {
 
   const handleFocusTaskFromCalendar = (taskId: string, dateKey: string) => {
     setSelectedRevisionProblemId(null);
+    setSelectedChecklistItemId(null);
     setSelectedTaskId(taskId);
     setSelectedForDate(dateKey);
     setActiveTab('today');
     handleStartTimer(taskId, dateKey);
+  };
+
+  // Project CRUD & Optional Checklist Task Handlers
+  const handleSaveProject = (data: {
+    name: string;
+    description: string;
+    color: string;
+    scheduleType: ProjectScheduleType;
+    customRepeatMode?: CustomRepeatMode;
+    intervalDays?: number;
+    daysOfWeek?: number[];
+    carryOverMissed: boolean;
+    defaultTargetMinutes: number;
+    status: ProjectStatus;
+    startDate: string;
+  }) => {
+    let nextProjects: ProjectItem[];
+    if (editingProject) {
+      nextProjects = projects.map((p) =>
+        p.id === editingProject.id
+          ? {
+              ...p,
+              name: data.name,
+              description: data.description || undefined,
+              color: data.color,
+              scheduleType: data.scheduleType,
+              customRepeatMode: data.customRepeatMode,
+              intervalDays: data.intervalDays,
+              daysOfWeek: data.daysOfWeek,
+              carryOverMissed: data.carryOverMissed,
+              defaultTargetMinutes: data.defaultTargetMinutes,
+              status: data.status,
+              startDate: data.startDate,
+            }
+          : p
+      );
+      setEditingProject(null);
+      showToast(`Updated project · ${data.name}`);
+    } else {
+      const newProject: ProjectItem = {
+        id: generateId(),
+        name: data.name,
+        description: data.description || undefined,
+        color: data.color,
+        scheduleType: data.scheduleType,
+        customRepeatMode: data.customRepeatMode,
+        intervalDays: data.intervalDays,
+        daysOfWeek: data.daysOfWeek,
+        carryOverMissed: data.carryOverMissed,
+        defaultTargetMinutes: data.defaultTargetMinutes,
+        status: 'active',
+        startDate: data.startDate || getDateKey(),
+        checklist: [],
+        createdAt: new Date().toISOString(),
+      };
+      nextProjects = [newProject, ...projects];
+      showToast(`Created project · ${data.name}`, 'Ready to focus directly or add checklist tasks.');
+    }
+
+    setProjects(nextProjects);
+    setTasks((prev) => syncProjectTasks(prev, nextProjects));
+  };
+
+  const handleUpdateProjectStatus = (projectId: string, status: ProjectStatus) => {
+    const target = projects.find((p) => p.id === projectId);
+    if (!target) return;
+    if (status !== 'active' && timer?.taskId === getProjectTaskId(projectId)) {
+      setTimer(null);
+    }
+    const nextProjects = projects.map((p) => (p.id === projectId ? { ...p, status } : p));
+    setProjects(nextProjects);
+    setTasks((prev) => syncProjectTasks(prev, nextProjects));
+    showToast(
+      status === 'active'
+        ? `Resumed · ${target.name}`
+        : status === 'paused'
+        ? `Paused · ${target.name}`
+        : `Completed · ${target.name}`
+    );
+  };
+
+  const handleDeleteProject = (projectId: string) => {
+    const projTaskId = getProjectTaskId(projectId);
+    if (timer?.taskId === projTaskId) {
+      setTimer(null);
+    }
+    if (selectedTaskId === projTaskId) {
+      setSelectedChecklistItemId(null);
+    }
+    const nextProjects = projects.filter((p) => p.id !== projectId);
+    setProjects(nextProjects);
+    setTasks((prev) => syncProjectTasks(prev, nextProjects));
+  };
+
+  const handleFocusProject = (projectId: string, checklistItemId?: string) => {
+    const projTaskId = getProjectTaskId(projectId);
+    const todayKey = getDateKey();
+    setSelectedRevisionProblemId(null);
+    setSelectedTaskId(projTaskId);
+    setSelectedForDate(todayKey);
+    setSelectedChecklistItemId(checklistItemId || null);
+    setActiveTab('today');
+    handleStartTimer(projTaskId, todayKey, undefined, checklistItemId);
+  };
+
+  const handleOpenManualLogProject = (projectId: string, checklistItemId?: string) => {
+    setManualLogTaskId(getProjectTaskId(projectId));
+    setManualLogForDate(undefined);
+    setManualLogChecklistItemId(checklistItemId || null);
+    setManualLogOpen(true);
+  };
+
+  const handleAddChecklistItem = (
+    projectId: string,
+    title: string,
+    targetMinutes: number,
+    startFocusImmediately?: boolean
+  ) => {
+    const cleanTitle = title.trim();
+    if (!cleanTitle) return;
+    const newItemId = generateId();
+    const newItem: ProjectChecklistItem = {
+      id: newItemId,
+      title: cleanTitle,
+      targetMinutes: Math.max(5, Math.min(720, targetMinutes || 30)),
+      completed: false,
+      createdAt: new Date().toISOString(),
+    };
+    const nextProjects = projects.map((p) =>
+      p.id === projectId ? { ...p, checklist: [...p.checklist, newItem] } : p
+    );
+    setProjects(nextProjects);
+    setTasks((prev) => syncProjectTasks(prev, nextProjects));
+
+    if (startFocusImmediately) {
+      handleFocusProject(projectId, newItemId);
+    }
+  };
+
+  const handleToggleChecklistItem = (projectId: string, itemId: string) => {
+    const todayKey = getDateKey();
+    setProjects((prev) =>
+      prev.map((p) =>
+        p.id !== projectId
+          ? p
+          : {
+              ...p,
+              checklist: p.checklist.map((c) =>
+                c.id !== itemId
+                  ? c
+                  : {
+                      ...c,
+                      completed: !c.completed,
+                      completedDate: !c.completed ? todayKey : undefined,
+                    }
+              ),
+            }
+      )
+    );
+  };
+
+  const handleUpdateChecklistItemTarget = (
+    projectId: string,
+    itemId: string,
+    targetMinutes: number
+  ) => {
+    setProjects((prev) =>
+      prev.map((p) =>
+        p.id !== projectId
+          ? p
+          : {
+              ...p,
+              checklist: p.checklist.map((c) =>
+                c.id === itemId
+                  ? { ...c, targetMinutes: Math.max(5, Math.min(720, targetMinutes || 30)) }
+                  : c
+              ),
+            }
+      )
+    );
+  };
+
+  const handleDeleteChecklistItem = (projectId: string, itemId: string) => {
+    if (timer?.projectChecklistItemId === itemId) {
+      setTimer(null);
+    }
+    if (selectedChecklistItemId === itemId) {
+      setSelectedChecklistItemId(null);
+    }
+    setProjects((prev) =>
+      prev.map((p) =>
+        p.id !== projectId
+          ? p
+          : {
+              ...p,
+              checklist: p.checklist.filter((c) => c.id !== itemId),
+            }
+      )
+    );
   };
 
   const handleUpdateSemesterStartDate = (startDate: string) => {
@@ -1348,8 +1713,17 @@ export default function App() {
     date: string;
     forDate: string;
     note: string;
+    projectChecklistItemId?: string;
   }) => {
-    recordSession(data.taskId, data.minutes * 60, data.date, data.forDate, data.note);
+    recordSession(
+      data.taskId,
+      data.minutes * 60,
+      data.date,
+      data.forDate,
+      data.note,
+      undefined,
+      data.projectChecklistItemId
+    );
   };
 
   const handleDeleteSession = (sessionId: string) => {
@@ -1358,7 +1732,7 @@ export default function App() {
 
   const handleExportBackup = () => {
     const payload = JSON.stringify(
-      { version: 5, tasks, sessions, leetcodeProblems, timetable, attendanceRecords },
+      { version: 6, tasks, projects, sessions, leetcodeProblems, timetable, attendanceRecords },
       null,
       2
     );
@@ -1384,6 +1758,9 @@ export default function App() {
         const importedAttendance: AttendanceRecord[] = Array.isArray(parsed.attendanceRecords)
           ? parsed.attendanceRecords
           : attendanceRecords;
+        const importedProjects: ProjectItem[] = Array.isArray(parsed.projects)
+          ? parsed.projects
+          : projects;
         const todayKey = getDateKey();
         const effective = getEffectiveAttendanceRecords(
           importedAttendance,
@@ -1392,7 +1769,13 @@ export default function App() {
         );
         setTimetable(importedTimetable);
         setAttendanceRecords(importedAttendance);
-        setTasks(syncTimetableTasks(parsed.tasks, importedTimetable, effective, todayKey));
+        setProjects(importedProjects);
+        setTasks(
+          syncProjectTasks(
+            syncTimetableTasks(parsed.tasks, importedTimetable, effective, todayKey),
+            importedProjects
+          )
+        );
         setSessions(parsed.sessions);
         if (Array.isArray(parsed.leetcodeProblems)) {
           setLeetcodeProblems(parsed.leetcodeProblems);
@@ -1415,13 +1798,23 @@ export default function App() {
     (timer?.revisionProblemId
       ? leetcodeProblems.find((p) => p.id === timer.revisionProblemId)
       : activeRevisionProblem) || null;
+  const activeMiniChecklist =
+    !activeMiniRevision
+      ? findProjectChecklistItem(timer?.projectChecklistItemId || selectedChecklistItemId)
+      : null;
+
+  const manualLogChecklistObj = useMemo(() => {
+    const found = findProjectChecklistItem(manualLogChecklistItemId);
+    return found ? { projectName: found.project.name, item: found.item } : null;
+  }, [projects, manualLogChecklistItemId]);
 
   const handleMiniStart = () => {
     if (!activeMiniTask) return;
     handleStartTimer(
       activeMiniTask.id,
       selectedForDate || getDateKey(),
-      activeMiniRevision?.id
+      activeMiniRevision?.id,
+      activeMiniChecklist?.item.id
     );
   };
 
@@ -1443,6 +1836,7 @@ export default function App() {
         variant="window"
         task={activeMiniTask}
         revisionProblem={activeMiniRevision}
+        projectChecklistItem={activeMiniChecklist}
         timer={timer}
         elapsedSeconds={elapsedSeconds}
         loggedSecondsForSelection={loggedSecondsForActiveSelection}
@@ -1484,6 +1878,7 @@ export default function App() {
         {activeTab === 'today' && (
           <TodayView
             tasks={tasks}
+            projects={projects}
             sessions={sessions}
             leetcodeProblems={leetcodeProblems}
             timetable={timetable}
@@ -1491,9 +1886,11 @@ export default function App() {
             selectedTaskId={selectedTaskId}
             selectedForDate={selectedForDate}
             activeRevisionProblem={activeRevisionProblem}
+            activeProjectChecklistItem={activeProjectChecklistItem}
             onSelectTask={handleSelectTask}
             onSelectRevisionProblem={handleSelectRevisionProblem}
             onClearRevisionFocus={() => setSelectedRevisionProblemId(null)}
+            onClearProjectChecklistFocus={() => setSelectedChecklistItemId(null)}
             timer={timer}
             elapsedSeconds={elapsedSeconds}
             timerMode={timerMode}
@@ -1522,13 +1919,23 @@ export default function App() {
               setTaskModalOpen(true);
             }}
             onDeleteTask={handleDeleteTask}
-            onOpenManualLog={(taskId, forDate) => {
+            onOpenManualLog={(taskId, forDate, checklistItemId) => {
               setManualLogTaskId(taskId);
               setManualLogForDate(forDate);
+              setManualLogChecklistItemId(checklistItemId || null);
               setManualLogOpen(true);
             }}
             onOpenTimetable={() => setActiveTab('timetable')}
             onOpenCalendarOnDate={handleOpenCalendarOnDate}
+            onOpenNewProject={() => {
+              setEditingProject(null);
+              setProjectModalOpen(true);
+            }}
+            onOpenProjects={() => setActiveTab('projects')}
+            onFocusProject={handleFocusProject}
+            onOpenManualLogProject={handleOpenManualLogProject}
+            onAddChecklistItem={handleAddChecklistItem}
+            onToggleChecklistItem={handleToggleChecklistItem}
             onEnterMiniMode={handleEnterMiniMode}
             isElectron={isElectron}
           />
@@ -1537,6 +1944,7 @@ export default function App() {
         {activeTab === 'calendar' && (
           <CalendarView
             tasks={tasks}
+            projects={projects}
             sessions={sessions}
             leetcodeProblems={leetcodeProblems}
             timetable={timetable}
@@ -1547,15 +1955,42 @@ export default function App() {
             onMarkAllDayStatus={handleMarkAllDayStatus}
             onToggleCompleteDate={handleToggleCompleteDate}
             onFocusTaskOnDate={handleFocusTaskFromCalendar}
+            onFocusProject={handleFocusProject}
             onSelectRevisionProblem={handleSelectRevisionProblem}
             onOpenManualLog={(taskId, forDate) => {
               setManualLogTaskId(taskId);
               setManualLogForDate(forDate);
+              setManualLogChecklistItemId(null);
               setManualLogOpen(true);
             }}
             onUpdateClassTopic={handleUpdateClassTopic}
             onUpdateSemesterStartDate={handleUpdateSemesterStartDate}
             onOpenTimetable={() => setActiveTab('timetable')}
+          />
+        )}
+
+        {activeTab === 'projects' && (
+          <ProjectsView
+            projects={projects}
+            sessions={sessions}
+            timer={timer}
+            elapsedSeconds={elapsedSeconds}
+            onOpenNewProject={() => {
+              setEditingProject(null);
+              setProjectModalOpen(true);
+            }}
+            onOpenEditProject={(project) => {
+              setEditingProject(project);
+              setProjectModalOpen(true);
+            }}
+            onUpdateProjectStatus={handleUpdateProjectStatus}
+            onDeleteProject={handleDeleteProject}
+            onFocusProject={handleFocusProject}
+            onOpenManualLogProject={handleOpenManualLogProject}
+            onAddChecklistItem={handleAddChecklistItem}
+            onToggleChecklistItem={handleToggleChecklistItem}
+            onUpdateChecklistItemTarget={handleUpdateChecklistItemTarget}
+            onDeleteChecklistItem={handleDeleteChecklistItem}
           />
         )}
 
@@ -1596,6 +2031,7 @@ export default function App() {
             onOpenManualLog={(taskId) => {
               setManualLogTaskId(taskId);
               setManualLogForDate(undefined);
+              setManualLogChecklistItemId(null);
               setManualLogOpen(true);
             }}
           />
@@ -1609,6 +2045,7 @@ export default function App() {
             onOpenManualLog={(taskId) => {
               setManualLogTaskId(taskId);
               setManualLogForDate(undefined);
+              setManualLogChecklistItemId(null);
               setManualLogOpen(true);
             }}
             onExportBackup={handleExportBackup}
@@ -1623,6 +2060,7 @@ export default function App() {
           variant="floating"
           task={activeMiniTask}
           revisionProblem={activeMiniRevision}
+          projectChecklistItem={activeMiniChecklist}
           timer={timer}
           elapsedSeconds={elapsedSeconds}
           loggedSecondsForSelection={loggedSecondsForActiveSelection}
@@ -1674,14 +2112,27 @@ export default function App() {
         onSave={handleSaveTask}
       />
 
+      <ProjectModal
+        isOpen={projectModalOpen}
+        editingProject={editingProject}
+        existingProjects={projects}
+        onClose={() => {
+          setProjectModalOpen(false);
+          setEditingProject(null);
+        }}
+        onSave={handleSaveProject}
+      />
+
       <ManualLogModal
         isOpen={manualLogOpen}
         tasks={tasks}
         defaultTaskId={manualLogTaskId || selectedTaskId}
         defaultForDate={manualLogForDate}
+        defaultChecklistItem={manualLogChecklistObj}
         onClose={() => {
           setManualLogOpen(false);
           setManualLogForDate(undefined);
+          setManualLogChecklistItemId(null);
         }}
         onLog={handleManualLog}
       />
