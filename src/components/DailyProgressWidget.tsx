@@ -1,5 +1,5 @@
 import React from 'react';
-import { formatMinutesCompact } from '../utils/storage';
+import { formatMinutesCompact, formatSecondsHuman } from '../utils/storage';
 
 export interface DailyProgressTaskItem {
   id: string;
@@ -15,11 +15,17 @@ export interface DailyProgressTaskItem {
 interface DailyProgressWidgetProps {
   items: DailyProgressTaskItem[];
   onSelectTask: (taskId: string) => void;
+  projectTodaySeconds?: number;
+  projectTargetMinutes?: number;
+  hasProjects?: boolean;
 }
 
 export const DailyProgressWidget: React.FC<DailyProgressWidgetProps> = ({
   items,
   onSelectTask,
+  projectTodaySeconds = 0,
+  projectTargetMinutes = 0,
+  hasProjects = false,
 }) => {
   const totalTargetMinutes = items.reduce((sum, item) => sum + item.targetMinutes, 0);
   const totalDoneSeconds = items.reduce((sum, item) => sum + item.doneSeconds, 0);
@@ -56,9 +62,11 @@ export const DailyProgressWidget: React.FC<DailyProgressWidgetProps> = ({
       ? `${totalDoneSeconds}s`
       : `${totalDoneMinutesDisplay} min`;
 
+  const showProjectsChip = hasProjects || projectTodaySeconds > 0;
+
   return (
     <section
-      aria-label="Daily Progress"
+      aria-label="Daily Learning Progress"
       className="bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl p-5 sm:p-6"
     >
       <div className="flex flex-col sm:flex-row sm:items-center gap-5">
@@ -69,7 +77,7 @@ export const DailyProgressWidget: React.FC<DailyProgressWidgetProps> = ({
               className="w-20 h-20 -rotate-90"
               viewBox="0 0 80 80"
               role="img"
-              aria-label={`${rawPercent}% of daily target minutes completed`}
+              aria-label={`${rawPercent}% of daily learning target minutes completed`}
             >
               <circle
                 cx="40"
@@ -105,20 +113,28 @@ export const DailyProgressWidget: React.FC<DailyProgressWidgetProps> = ({
           {/* Mobile Title Summary beside ring */}
           <div className="sm:hidden space-y-1 min-w-0">
             <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Daily Progress
+              Daily Learning Progress
             </h2>
             <p className="text-xs font-mono tabular-nums text-slate-700 dark:text-slate-300 font-medium">
               {doneLabel} / {totalTargetMinutes} min
             </p>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {totalTargetMinutes === 0
-                ? 'No tasks scheduled today'
+                ? 'No learning tasks scheduled today'
                 : isGoalReached
                 ? extraMinutes > 0
                   ? `Goal reached · +${extraMinutes} min extra`
-                  : 'Daily minute target reached'
+                  : 'Daily learning target reached'
                 : `${remainingMinutes} min remaining`}
             </p>
+            {showProjectsChip && (
+              <p className="text-xs font-mono tabular-nums text-indigo-700 dark:text-indigo-400">
+                Projects today: {formatSecondsHuman(projectTodaySeconds)}
+                {projectTargetMinutes > 0
+                  ? ` / ${formatMinutesCompact(projectTargetMinutes)}`
+                  : ''}
+              </p>
+            )}
           </div>
         </div>
 
@@ -127,7 +143,7 @@ export const DailyProgressWidget: React.FC<DailyProgressWidgetProps> = ({
           <div className="hidden sm:flex items-baseline justify-between gap-4">
             <div className="flex items-baseline gap-2.5 flex-wrap">
               <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Daily Progress
+                Daily Learning Progress
               </h2>
               <span aria-hidden="true" className="text-slate-300 dark:text-slate-600 text-xs">
                 ·
@@ -136,6 +152,19 @@ export const DailyProgressWidget: React.FC<DailyProgressWidgetProps> = ({
                 {completedTasksCount} of {items.length}{' '}
                 {items.length === 1 ? 'task' : 'tasks'} completed
               </span>
+              {showProjectsChip && (
+                <>
+                  <span aria-hidden="true" className="text-slate-300 dark:text-slate-600 text-xs">
+                    ·
+                  </span>
+                  <span className="text-xs font-mono tabular-nums text-indigo-700 dark:text-indigo-400 font-medium">
+                    Projects {formatSecondsHuman(projectTodaySeconds)}
+                    {projectTargetMinutes > 0
+                      ? ` / ${formatMinutesCompact(projectTargetMinutes)}`
+                      : ''}
+                  </span>
+                </>
+              )}
             </div>
 
             <div className="flex items-baseline gap-2 font-mono tabular-nums text-xs shrink-0">

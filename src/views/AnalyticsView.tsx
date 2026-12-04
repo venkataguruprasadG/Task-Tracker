@@ -21,6 +21,7 @@ import {
   ONE_TIME_DEFAULT_COLOR,
 } from '../utils/storage';
 import { ActivityHeatmap } from '../components/ActivityHeatmap';
+import { isProjectSession } from '../utils/projects';
 
 interface AnalyticsViewProps {
   tasks: StudyTask[];
@@ -32,6 +33,7 @@ interface AnalyticsViewProps {
 
 type RangePreset = 7 | 14 | 30 | 'custom';
 type LineChartMode = 'worm' | 'daily';
+type AnalyticsScope = 'all' | 'learning' | 'projects';
 
 interface GraphSeries {
   key: string;
@@ -51,6 +53,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 }) => {
   const [preset, setPreset] = useState<RangePreset>(7);
   const [customDaysInput, setCustomDaysInput] = useState<string>('21');
+  const [scopeFilter, setScopeFilter] = useState<AnalyticsScope>('all');
   const [taskFilter, setTaskFilter] = useState<string>('all');
   const [lineMode, setLineMode] = useState<LineChartMode>('worm');
   const [hiddenSeriesKeys, setHiddenSeriesKeys] = useState<Set<string>>(() => new Set());
@@ -69,21 +72,63 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     return map;
   }, [tasks]);
 
+  const projectTaskIdSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const t of tasks) {
+      if (t.source === 'project') set.add(t.id);
+    }
+    return set;
+  }, [tasks]);
+
+  const scopedTasks = useMemo(() => {
+    if (scopeFilter === 'learning') return tasks.filter((t) => t.source !== 'project');
+    if (scopeFilter === 'projects') return tasks.filter((t) => t.source === 'project');
+    return tasks;
+  }, [tasks, scopeFilter]);
+
+  const scopedSessions = useMemo(() => {
+    if (scopeFilter === 'learning') {
+      return sessions.filter((s) => !isProjectSession(s, projectTaskIdSet));
+    }
+    if (scopeFilter === 'projects') {
+      return sessions.filter((s) => isProjectSession(s, projectTaskIdSet));
+    }
+    return sessions;
+  }, [sessions, scopeFilter, projectTaskIdSet]);
+
   const filteredSessions = useMemo(() => {
-    if (taskFilter === 'all') return sessions;
-    return sessions.filter((s) => s.taskId === taskFilter);
-  }, [sessions, taskFilter]);
+    if (taskFilter === 'all') return scopedSessions;
+    return scopedSessions.filter((s) => s.taskId === taskFilter);
+  }, [scopedSessions, taskFilter]);
+
+  const periodSplitMinutes = useMemo(() => {
+    const startKey = getOffsetDateKey(-(activeDays - 1));
+    let learningMins = 0;
+    let projectMins = 0;
+    for (const s of sessions) {
+      if (s.date < startKey) continue;
+      if (isProjectSession(s, projectTaskIdSet)) {
+        projectMins += s.durationSeconds / 60;
+      } else {
+        learningMins += s.durationSeconds / 60;
+      }
+    }
+    return {
+      learningMinutes: Math.round(learningMins),
+      projectMinutes: Math.round(projectMins),
+    };
+  }, [sessions, activeDays, projectTaskIdSet]);
 
   const dailyTargetMinutes = useMemo(() => {
     if (taskFilter !== 'all') {
       const task = tasks.find((t) => t.id === taskFilter);
       return task?.targetMinutes || 60;
     }
-    const dailyTotal = tasks
+    const dailyTotal = scopedTasks
       .filter((t) => isRecurringTask(t) && !t.archived && !t.paused && !t.flexible)
       .reduce((sum, t) => sum + t.targetMinutes, 0);
     return dailyTotal > 0 ? dailyTotal : 60;
-  }, [tasks, taskFilter]);
+  }, [tasks, scopedTasks, taskFilter]);
 
   // Build line series: one unique colored line per recurring habit/project + one shared neutral line for one-time tasks
   const graphSeries = useMemo<GraphSeries[]>(() => {
@@ -96,11 +141,11 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
 
     const visibleTasks =
       taskFilter === 'all'
-        ? tasks.filter(
+        ? scopedTasks.filter(
             (t) =>
               !t.archived || (t.source === 'project' && sessionTaskIdsInWindow.has(t.id))
           )
-        : tasks.filter((t) => t.id === taskFilter);
+        : scopedTasks.filter((t) => t.id === taskFilter);
 
     const recurringHabits = visibleTasks.filter((t) => isRecurringTask(t) || t.source === 'project');
     recurringHabits.forEach((task, idx) => {
@@ -131,7 +176,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
     }
 
     return list;
-  }, [tasks, filteredSessions, activeDays, taskFilter]);
+  }, [scopedTasks, filteredSessions, activeDays, taskFilter]);
 
   // Build daily and cumulative (cricket-worm) data points across activeDays
   const lineChartData = useMemo(() => {
@@ -279,7 +324,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       { title: string; category: string; color: string; minutes: number; count: number }
     >();
 
-    for (const s of sessions) {
+    for (const s of scopedSessions) {
       if (s.date < startDateKey) continue;
       const matchedTask = taskById.get(s.taskId);
       const color = matchedTask ? getTaskColor(matchedTask) : ONE_TIME_DEFAULT_COLOR;
@@ -304,7 +349,7 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       ...item,
       sharePercent: Math.round((item.minutes / maxMinutes) * 100),
     }));
-  }, [sessions, activeDays, taskById]);
+  }, [scopedSessions, activeDays, taskById]);
 
   const toggleSeriesVisibility = (key: string) => {
     setHiddenSeriesKeys((prev) => {
@@ -388,14 +433,47 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          {/* Separated Scope Switch: All | Learning | Projects */}
+          <div className="inline-flex items-center p-1 bg-slate-100 dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-lg">
+            {(
+              [
+                { id: 'all', label: 'All' },
+                { id: 'learning', label: 'Learning' },
+                { id: 'projects', label: 'Projects' },
+              ] as const
+            ).map((sc) => (
+              <button
+                key={sc.id}
+                type="button"
+                onClick={() => {
+                  setScopeFilter(sc.id);
+                  setTaskFilter('all');
+                }}
+                className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                  scopeFilter === sc.id
+                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                {sc.label}
+              </button>
+            ))}
+          </div>
+
           <select
             aria-label="Filter analytics by task"
             value={taskFilter}
             onChange={(e) => setTaskFilter(e.target.value)}
             className="bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 focus:outline-none cursor-pointer"
           >
-            <option value="all">All Activities</option>
-            {tasks.map((t) => (
+            <option value="all">
+              {scopeFilter === 'learning'
+                ? 'All Learning'
+                : scopeFilter === 'projects'
+                ? 'All Projects'
+                : 'All Activities'}
+            </option>
+            {scopedTasks.map((t) => (
               <option key={t.id} value={t.id}>
                 {t.title}
               </option>
@@ -462,12 +540,20 @@ export const AnalyticsView: React.FC<AnalyticsViewProps> = ({
       {/* 4-Column Summary Strip */}
       <section className="grid grid-cols-2 lg:grid-cols-4 bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl divide-y lg:divide-y-0 sm:divide-x divide-slate-200 dark:divide-slate-800">
         <div className="p-5 space-y-1">
-          <div className="text-xs text-slate-500 dark:text-slate-400">Total Logged</div>
+          <div className="text-xs text-slate-500 dark:text-slate-400">
+            {scopeFilter === 'learning'
+              ? 'Learning Logged'
+              : scopeFilter === 'projects'
+              ? 'Projects Logged'
+              : 'Total Logged'}
+          </div>
           <div className="text-2xl font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
             {formatMinutesCompact(stats.totalMinutes)}
           </div>
-          <div className="text-xs text-slate-500 dark:text-slate-400">
-            Last {activeDays} {activeDays === 1 ? 'day' : 'days'}
+          <div className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+            {scopeFilter === 'all' && taskFilter === 'all'
+              ? `Learn ${formatMinutesCompact(periodSplitMinutes.learningMinutes)} · Proj ${formatMinutesCompact(periodSplitMinutes.projectMinutes)}`
+              : `Last ${activeDays} ${activeDays === 1 ? 'day' : 'days'}`}
           </div>
         </div>
 

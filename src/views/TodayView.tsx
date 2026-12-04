@@ -80,6 +80,8 @@ import {
   getNextProjectScheduledDate,
   getProjectTaskId,
   isProjectScheduledOnDate,
+  isProjectSession,
+  isProjectTaskId,
 } from '../utils/projects';
 
 interface TodayViewProps {
@@ -251,10 +253,55 @@ export const TodayView: React.FC<TodayViewProps> = ({
     [sessions, todayKey]
   );
 
-  const totalTodayLoggedSeconds = useMemo(() => {
-    const saved = todaySessions.reduce((acc, s) => acc + s.durationSeconds, 0);
-    return saved + (timer ? elapsedSeconds : 0);
-  }, [todaySessions, timer, elapsedSeconds]);
+  const projectTaskIdSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const p of projects) set.add(getProjectTaskId(p.id));
+    for (const t of tasks) {
+      if (t.source === 'project') set.add(t.id);
+    }
+    return set;
+  }, [projects, tasks]);
+
+  const {
+    todayLearningSeconds,
+    todayProjectSeconds,
+    totalTodayLoggedSeconds,
+    projectsWorkedTodayCount,
+  } = useMemo(() => {
+    let learningSecs = 0;
+    let projectSecs = 0;
+    const workedProjIds = new Set<string>();
+
+    for (const s of todaySessions) {
+      if (isProjectSession(s, projectTaskIdSet)) {
+        projectSecs += s.durationSeconds;
+        workedProjIds.add(s.taskId);
+      } else {
+        learningSecs += s.durationSeconds;
+      }
+    }
+
+    if (timer && elapsedSeconds > 0) {
+      const isLiveProject =
+        !timer.revisionProblemId &&
+        (Boolean(timer.projectChecklistItemId) ||
+          isProjectTaskId(timer.taskId) ||
+          projectTaskIdSet.has(timer.taskId));
+      if (isLiveProject) {
+        projectSecs += elapsedSeconds;
+        workedProjIds.add(timer.taskId);
+      } else {
+        learningSecs += elapsedSeconds;
+      }
+    }
+
+    return {
+      todayLearningSeconds: learningSecs,
+      todayProjectSeconds: projectSecs,
+      totalTodayLoggedSeconds: learningSecs + projectSecs,
+      projectsWorkedTodayCount: workedProjIds.size,
+    };
+  }, [todaySessions, projectTaskIdSet, timer, elapsedSeconds]);
 
   // Missed carryover items grouped by task (one row per task showing how many days are due)
   const missedCarryoverGroups = useMemo(() => {
@@ -501,14 +548,29 @@ export const TodayView: React.FC<TodayViewProps> = ({
     [tasks]
   );
 
-  const dailyTargetTotalMinutes = useMemo(
-    () => scheduledTodayHabits.reduce((sum, t) => sum + t.targetMinutes, 0),
+  const scheduledTodayLearningHabits = useMemo(
+    () => scheduledTodayHabits.filter((t) => t.source !== 'project'),
     [scheduledTodayHabits]
   );
 
+  const scheduledTodayProjectTasks = useMemo(
+    () => scheduledTodayHabits.filter((t) => t.source === 'project'),
+    [scheduledTodayHabits]
+  );
+
+  const learningDailyTargetMinutes = useMemo(
+    () => scheduledTodayLearningHabits.reduce((sum, t) => sum + t.targetMinutes, 0),
+    [scheduledTodayLearningHabits]
+  );
+
+  const projectDailyTargetMinutes = useMemo(
+    () => scheduledTodayProjectTasks.reduce((sum, t) => sum + t.targetMinutes, 0),
+    [scheduledTodayProjectTasks]
+  );
+
   const dailyCompletedCount = useMemo(
-    () => scheduledTodayHabits.filter((t) => t.completedDates.includes(todayKey)).length,
-    [scheduledTodayHabits, todayKey]
+    () => scheduledTodayLearningHabits.filter((t) => t.completedDates.includes(todayKey)).length,
+    [scheduledTodayLearningHabits, todayKey]
   );
 
   // Live waterfall allocation preview for currently running/paused timer
@@ -559,20 +621,9 @@ export const TodayView: React.FC<TodayViewProps> = ({
     const activeOneTimeForToday = oneTimeTasks.filter(
       (t) => t.completedDates.length === 0 || t.completedDates.includes(todayKey)
     );
-    const scheduledIds = new Set(scheduledTodayHabits.map((t) => t.id));
-    const activeWorkedFlexibleProjects = tasks.filter((t) => {
-      if (t.archived || t.source !== 'project' || scheduledIds.has(t.id)) return false;
-      const savedToday = secondsByTaskAndForDate.get(`${t.id}__${todayKey}`) || 0;
-      const isTimedNow = Boolean(timer && !timer.revisionProblemId && timer.taskId === t.id);
-      return savedToday > 0 || isTimedNow;
-    });
-    const todaysTasks = [
-      ...scheduledTodayHabits,
-      ...activeWorkedFlexibleProjects,
-      ...activeOneTimeForToday,
-    ];
+    const todaysLearningTasks = [...scheduledTodayLearningHabits, ...activeOneTimeForToday];
 
-    return todaysTasks.map((task, idx) => {
+    return todaysLearningTasks.map((task, idx) => {
       const savedSecs = secondsByTaskAndForDate.get(`${task.id}__${todayKey}`) || 0;
       const liveSecs = liveSecondsByTaskAndForDate.get(`${task.id}__${todayKey}`) || 0;
       const isRunningThis =
@@ -594,8 +645,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
       };
     });
   }, [
-    tasks,
-    scheduledTodayHabits,
+    scheduledTodayLearningHabits,
     oneTimeTasks,
     todayKey,
     secondsByTaskAndForDate,
@@ -1034,9 +1084,12 @@ export const TodayView: React.FC<TodayViewProps> = ({
         </div>
       </div>
 
-      {/* Daily Progress Widget */}
+      {/* Daily Learning Progress Widget (with separated Projects Today readout) */}
       <DailyProgressWidget
         items={dailyProgressItems}
+        projectTodaySeconds={todayProjectSeconds}
+        projectTargetMinutes={projectDailyTargetMinutes}
+        hasProjects={activeProjects.length > 0}
         onSelectTask={(taskId) => {
           onClearRevisionFocus();
           onClearProjectChecklistFocus();
@@ -1070,25 +1123,53 @@ export const TodayView: React.FC<TodayViewProps> = ({
         overflowBannerText={liveOverflowBannerText}
       />
 
-      {/* Clean 3-Stat Daily Summary Strip */}
-      <section className="grid grid-cols-1 sm:grid-cols-3 bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-slate-800">
+      {/* Clean 4-Stat Daily Summary Strip (Separated Learning vs Projects Time) */}
+      <section className="grid grid-cols-2 lg:grid-cols-4 bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl divide-y lg:divide-y-0 sm:divide-x divide-slate-200 dark:divide-slate-800">
         <div className="p-5 space-y-1">
-          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            Studied Today
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+            <BookOpen className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
+            <span>Learning Today</span>
           </div>
           <div className="text-2xl font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
-            {formatSecondsHuman(totalTodayLoggedSeconds)}
+            {formatSecondsHuman(todayLearningSeconds)}
           </div>
           <div className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-            {dailyTargetTotalMinutes > 0
-              ? `Daily target ${formatMinutesCompact(dailyTargetTotalMinutes)}`
-              : 'No daily target set'}
+            {learningDailyTargetMinutes > 0
+              ? `Target ${formatMinutesCompact(learningDailyTargetMinutes)}`
+              : 'Classes, habits & revisions'}
           </div>
         </div>
 
         <div className="p-5 space-y-1">
           <div className="text-xs font-medium text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
-            <Flame className="w-3.5 h-3.5 text-amber-500" />
+            <FolderKanban className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+            <span>Projects Today</span>
+          </div>
+          <div className="text-2xl font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+            {formatSecondsHuman(todayProjectSeconds)}
+          </div>
+          <div className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+            {projectDailyTargetMinutes > 0
+              ? `Target ${formatMinutesCompact(projectDailyTargetMinutes)}${
+                  todayLearningSeconds > 0 && todayProjectSeconds > 0
+                    ? ` · All ${formatSecondsHuman(totalTodayLoggedSeconds)}`
+                    : ''
+                }`
+              : projectsWorkedTodayCount > 0
+              ? `${projectsWorkedTodayCount} ${
+                  projectsWorkedTodayCount === 1 ? 'project' : 'projects'
+                } · All ${formatSecondsHuman(totalTodayLoggedSeconds)}`
+              : activeProjects.length > 0
+              ? `${activeProjects.length} active ${
+                  activeProjects.length === 1 ? 'project' : 'projects'
+                }`
+              : 'No projects logged today'}
+          </div>
+        </div>
+
+        <div className="p-5 space-y-1">
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+            <Flame className="w-3.5 h-3.5 text-amber-500 shrink-0" />
             <span>Daily Streak</span>
           </div>
           <div className="text-2xl font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
@@ -1104,12 +1185,12 @@ export const TodayView: React.FC<TodayViewProps> = ({
 
         <div className="p-5 space-y-1">
           <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            Scheduled Today
+            Study Tasks Today
           </div>
           <div className="text-2xl font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
             {dailyCompletedCount}{' '}
             <span className="text-sm font-normal text-slate-400 dark:text-slate-500">
-              / {scheduledTodayHabits.length}
+              / {scheduledTodayLearningHabits.length}
             </span>
           </div>
           <div className="text-xs text-slate-500 dark:text-slate-400">

@@ -50,6 +50,7 @@ import {
   formatProjectScheduleLabel,
   getProjectTaskId,
   isProjectScheduledOnDate,
+  isProjectSession,
 } from '../utils/projects';
 
 interface CalendarViewProps {
@@ -82,7 +83,8 @@ interface CalendarViewProps {
   onOpenTimetable: () => void;
 }
 
-type InspectorTab = 'all' | 'classes' | 'tasks' | 'sessions';
+type TaskPanelFilter = 'all' | 'classes' | 'habits' | 'revisions';
+type LogPanelFilter = 'all' | 'learning' | 'projects';
 type SlotBarState = 'attended' | 'absent' | 'cancelled' | 'unmarked' | 'upcoming';
 
 const WEEKDAY_HEADERS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
@@ -168,7 +170,8 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   const initialParts = parseDateParts(selectedDate);
   const [viewYear, setViewYear] = useState<number>(initialParts.year);
   const [viewMonth, setViewMonth] = useState<number>(initialParts.month);
-  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('all');
+  const [taskFilter, setTaskFilter] = useState<TaskPanelFilter>('all');
+  const [logFilter, setLogFilter] = useState<LogPanelFilter>('all');
   const [editingTopicTaskId, setEditingTopicTaskId] = useState<string | null>(null);
   const [topicDraft, setTopicDraft] = useState<string>('');
 
@@ -205,6 +208,15 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     [timetable.subjects]
   );
 
+  const projectTaskIdSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const p of projects) set.add(getProjectTaskId(p.id));
+    for (const t of tasks) {
+      if (t.source === 'project') set.add(t.id);
+    }
+    return set;
+  }, [projects, tasks]);
+
   const attendanceByDateAndSlot = useMemo(() => {
     const map = new Map<string, AttendanceRecord>();
     for (const r of attendanceRecords) {
@@ -226,14 +238,21 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     [timetable, attendanceRecords, todayKey]
   );
 
-  // Study seconds logged by calendar date (actual study date)
-  const loggedSecondsByDate = useMemo(() => {
-    const map = new Map<string, number>();
+  // Study seconds logged by calendar date (split between learning and projects)
+  const loggedSplitByDate = useMemo(() => {
+    const map = new Map<string, { total: number; learning: number; projects: number }>();
     for (const s of sessions) {
-      map.set(s.date, (map.get(s.date) || 0) + s.durationSeconds);
+      const entry = map.get(s.date) || { total: 0, learning: 0, projects: 0 };
+      entry.total += s.durationSeconds;
+      if (isProjectSession(s, projectTaskIdSet)) {
+        entry.projects += s.durationSeconds;
+      } else {
+        entry.learning += s.durationSeconds;
+      }
+      map.set(s.date, entry);
     }
     return map;
-  }, [sessions]);
+  }, [sessions, projectTaskIdSet]);
 
   // Logged seconds per (taskId + obligationDate)
   const secondsByTaskAndForDate = useMemo(() => {
@@ -261,10 +280,17 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
   // Monthly overview metrics for the currently displayed month
   const monthSummary = useMemo(() => {
     let totalStudiedSeconds = 0;
+    let learningSeconds = 0;
+    let projectSeconds = 0;
     const activeStudyDates = new Set<string>();
     for (const s of sessions) {
       if (s.date.startsWith(viewMonthPrefix)) {
         totalStudiedSeconds += s.durationSeconds;
+        if (isProjectSession(s, projectTaskIdSet)) {
+          projectSeconds += s.durationSeconds;
+        } else {
+          learningSeconds += s.durationSeconds;
+        }
         if (s.durationSeconds >= 60) activeStudyDates.add(s.date);
       }
     }
@@ -291,6 +317,8 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
 
     return {
       totalStudiedSeconds,
+      learningSeconds,
+      projectSeconds,
       activeStudyDays: activeStudyDates.size,
       attended,
       conducted,
@@ -298,7 +326,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       attendancePct,
       completedTasksCount,
     };
-  }, [sessions, attendanceRecords, tasks, viewMonthPrefix]);
+  }, [sessions, attendanceRecords, tasks, viewMonthPrefix, projectTaskIdSet]);
 
   // Precompute metadata for every visible cell in the current month grid
   const cellMetaMap = useMemo(() => {
@@ -314,8 +342,9 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
         hasCancelRange: boolean;
         hasOverride: boolean;
         loggedSeconds: number;
+        learningSeconds: number;
+        projectSeconds: number;
         revisionsDueCount: number;
-        completedTasksCount: number;
       }
     >();
 
@@ -356,10 +385,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       }
 
       const activeRanges = getActiveCancellationRangesForDate(d, timetable);
-      let completedTasksCount = 0;
-      for (const t of tasks) {
-        if (!t.archived && t.completedDates.includes(d)) completedTasksCount += 1;
-      }
+      const daySplit = loggedSplitByDate.get(d);
 
       map.set(d, {
         trackableSlotsCount: trackableSlots.length,
@@ -370,9 +396,10 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
         slotBars,
         hasCancelRange: activeRanges.length > 0,
         hasOverride: activeOverrides.length > 0,
-        loggedSeconds: loggedSecondsByDate.get(d) || 0,
+        loggedSeconds: daySplit?.total || 0,
+        learningSeconds: daySplit?.learning || 0,
+        projectSeconds: daySplit?.projects || 0,
         revisionsDueCount: (revisionsDueByDate.get(d) || []).length,
-        completedTasksCount,
       });
     }
 
@@ -384,8 +411,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     semesterStartDate,
     todayKey,
     attendanceByDateAndSlot,
-    tasks,
-    loggedSecondsByDate,
+    loggedSplitByDate,
     revisionsDueByDate,
   ]);
 
@@ -462,7 +488,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     });
   }, [projects, sessions, selectedDate]);
 
-  // One-time tasks relevant to selectedDate (completed on selectedDate, or open when viewing today)
+  // One-time tasks relevant to selectedDate
   const selectedDayOneTimeTasks = useMemo(() => {
     return tasks.filter((t) => {
       if (t.archived || t.repeat !== 'once') return false;
@@ -471,7 +497,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     });
   }, [tasks, selectedDate, todayKey]);
 
-  // LeetCode revisions due on selectedDate (include overdue when viewing Today)
+  // LeetCode revisions due on selectedDate
   const selectedDayRevisions = useMemo(() => {
     if (selectedDate === todayKey) {
       return leetcodeProblems
@@ -490,7 +516,35 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       .sort((a, b) => b.loggedAt.localeCompare(a.loggedAt));
   }, [sessions, selectedDate]);
 
-  const selectedDayLoggedSeconds = loggedSecondsByDate.get(selectedDate) || 0;
+  const selectedDayTimeSplit = useMemo(() => {
+    let learning = 0;
+    let project = 0;
+    for (const s of selectedDaySessions) {
+      if (isProjectSession(s, projectTaskIdSet)) {
+        project += s.durationSeconds;
+      } else {
+        learning += s.durationSeconds;
+      }
+    }
+    const total = learning + project;
+    return {
+      learning,
+      project,
+      total,
+      learningPct: total > 0 ? Math.round((learning / total) * 100) : 0,
+      projectPct: total > 0 ? Math.round((project / total) * 100) : 0,
+    };
+  }, [selectedDaySessions, projectTaskIdSet]);
+
+  const visibleSessions = useMemo(() => {
+    if (logFilter === 'learning') {
+      return selectedDaySessions.filter((s) => !isProjectSession(s, projectTaskIdSet));
+    }
+    if (logFilter === 'projects') {
+      return selectedDaySessions.filter((s) => isProjectSession(s, projectTaskIdSet));
+    }
+    return selectedDaySessions;
+  }, [selectedDaySessions, logFilter, projectTaskIdSet]);
 
   const handlePrevMonth = () => {
     if (viewMonth === 0) {
@@ -521,16 +575,22 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
     onSelectDate(addDaysToDateKey(selectedDate, delta));
   };
 
-  const totalTasksOnSelectedDate =
-    selectedDayClassTasks.length +
+  const habitsAndProjectsCount =
     selectedDayManualHabits.length +
     selectedDayProjects.length +
-    selectedDayOneTimeTasks.length +
-    selectedDayRevisions.length;
+    selectedDayOneTimeTasks.length;
 
-  const showClassesSection = inspectorTab === 'all' || inspectorTab === 'classes';
-  const showTasksSection = inspectorTab === 'all' || inspectorTab === 'tasks';
-  const showSessionsSection = inspectorTab === 'all' || inspectorTab === 'sessions';
+  const totalTasksOnSelectedDate =
+    selectedDayClassTasks.length + habitsAndProjectsCount + selectedDayRevisions.length;
+
+  const showClassTasks = taskFilter === 'all' || taskFilter === 'classes';
+  const showHabitsAndProjects = taskFilter === 'all' || taskFilter === 'habits';
+  const showRevisions = taskFilter === 'all' || taskFilter === 'revisions';
+
+  const visibleTaskItemsCount =
+    (showClassTasks ? selectedDayClassTasks.length : 0) +
+    (showHabitsAndProjects ? habitsAndProjectsCount : 0) +
+    (showRevisions ? selectedDayRevisions.length : 0);
 
   return (
     <div className="max-w-6xl mx-auto px-4 sm:px-6 py-8 space-y-6">
@@ -541,7 +601,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
             Calendar
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-            Select any date to mark attendance, review tasks, and inspect logged study time.
+            Select any date to mark class attendance, inspect daily tasks, and track learning vs. project hours.
           </p>
         </div>
 
@@ -576,14 +636,14 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
       <section className="grid grid-cols-2 lg:grid-cols-4 bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl divide-y lg:divide-y-0 sm:divide-x divide-slate-200 dark:divide-slate-800">
         <div className="p-4 sm:p-5 space-y-1">
           <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            Studied ({shortMonthName})
+            Logged ({shortMonthName})
           </div>
           <div className="text-xl sm:text-2xl font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
             {formatSecondsHuman(monthSummary.totalStudiedSeconds)}
           </div>
           <div className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-            {monthSummary.activeStudyDays} active{' '}
-            {monthSummary.activeStudyDays === 1 ? 'day' : 'days'}
+            Learn {formatSecondsHuman(monthSummary.learningSeconds)} · Proj{' '}
+            {formatSecondsHuman(monthSummary.projectSeconds)}
           </div>
         </div>
 
@@ -620,8 +680,9 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
           <div className="text-xl sm:text-2xl font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
             {monthSummary.completedTasksCount}
           </div>
-          <div className="text-xs text-slate-500 dark:text-slate-400">
-            Classes, habits &amp; projects
+          <div className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+            {monthSummary.activeStudyDays} active{' '}
+            {monthSummary.activeStudyDays === 1 ? 'day' : 'days'}
           </div>
         </div>
 
@@ -654,7 +715,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
         </div>
       </section>
 
-      {/* Slim Unmarked Dates Quick-Jump Strip (only when multiple days need attention) */}
+      {/* Slim Unmarked Dates Quick-Jump Strip */}
       {semesterStats.unmarkedDates.length > 0 && (
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 px-4 py-2.5 bg-amber-50/75 dark:bg-amber-950/20 border border-amber-200/80 dark:border-amber-500/30 rounded-xl text-xs">
           <div className="flex items-center gap-2 text-amber-900 dark:text-amber-200">
@@ -695,17 +756,15 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
         </div>
       )}
 
-      {/* Main 2-Column Calendar + Unified Day Agenda Workspace */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      {/* Row 1: Equal-Height Side-by-Side — Month Calendar (Left) + Selected Day Classes (Right) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
         {/* Left: Spacious Month Calendar Matrix */}
-        <section className="lg:col-span-7 bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden">
+        <section className="lg:col-span-7 bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden flex flex-col">
           {/* Month Controls Bar */}
-          <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3">
-            <div>
-              <h2 className="text-lg font-semibold tracking-tight text-slate-900 dark:text-slate-100">
-                {monthHeading}
-              </h2>
-            </div>
+          <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
+            <h2 className="text-lg font-semibold tracking-tight text-slate-900 dark:text-slate-100">
+              {monthHeading}
+            </h2>
 
             <div className="inline-flex items-center p-0.5 bg-slate-100 dark:bg-[#0D1117] border border-slate-200/80 dark:border-slate-800 rounded-lg">
               <button
@@ -735,7 +794,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
           </div>
 
           {/* Weekday Headers */}
-          <div className="grid grid-cols-7 border-b border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-[#10151E]">
+          <div className="grid grid-cols-7 border-b border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-[#10151E] shrink-0">
             {WEEKDAY_HEADERS.map((day, idx) => (
               <div
                 key={day}
@@ -751,7 +810,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
           </div>
 
           {/* Crisp Hairline Matrix Grid */}
-          <div className="grid grid-cols-7 gap-px bg-slate-200/75 dark:bg-slate-800/80">
+          <div className="grid grid-cols-7 gap-px bg-slate-200/75 dark:bg-slate-800/80 flex-1">
             {gridCells.map((cell) => {
               const d = cell.dateKey;
               const dayNum = Number(d.slice(8, 10));
@@ -773,7 +832,6 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                   'bg-slate-50/45 dark:bg-[#111620] hover:bg-slate-50 dark:hover:bg-[#181F2C]';
               }
 
-              // Clean human-readable middle subtext for class days
               let classSubLabel = '';
               if (meta && showClassBars) {
                 if (meta.unmarkedCount > 0) {
@@ -800,7 +858,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                   key={d}
                   type="button"
                   onClick={() => onSelectDate(d)}
-                  className={`relative min-h-[86px] sm:min-h-[102px] p-2 sm:p-2.5 text-left flex flex-col justify-between transition-colors cursor-pointer focus-visible:z-20 ${cellBg} ${
+                  className={`relative min-h-[82px] sm:min-h-[94px] p-2 sm:p-2.5 text-left flex flex-col justify-between transition-colors cursor-pointer focus-visible:z-20 ${cellBg} ${
                     isSelected
                       ? 'ring-2 ring-inset ring-teal-600 dark:ring-teal-400 z-10'
                       : ''
@@ -846,7 +904,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                   </div>
 
                   {/* Middle: Segmented Class Attendance Bar */}
-                  <div className="my-1.5 space-y-1">
+                  <div className="my-1 space-y-1">
                     {showClassBars && meta && (
                       <>
                         <div
@@ -889,10 +947,15 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                     )}
                   </div>
 
-                  {/* Bottom Row: Study Time & Revisions */}
+                  {/* Bottom Row: Logged Time & Revisions */}
                   <div className="min-h-[14px] flex items-end justify-between gap-1">
                     {meta && meta.loggedSeconds > 0 ? (
-                      <span className="text-[11px] font-mono tabular-nums font-medium text-teal-700 dark:text-teal-400 leading-none">
+                      <span
+                        className="text-[11px] font-mono tabular-nums font-medium text-teal-700 dark:text-teal-400 leading-none"
+                        title={`Learning ${formatMinutesCompact(
+                          meta.learningSeconds / 60
+                        )} · Projects ${formatMinutesCompact(meta.projectSeconds / 60)}`}
+                      >
                         {formatMinutesCompact(meta.loggedSeconds / 60)}
                       </span>
                     ) : (
@@ -914,7 +977,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
           </div>
 
           {/* Clean Unboxed Bar Legend */}
-          <div className="px-5 py-3 border-t border-slate-100 dark:border-slate-800 bg-slate-50/50 dark:bg-[#10151E] flex items-center justify-between gap-4 flex-wrap text-xs text-slate-500 dark:text-slate-400">
+          <div className="px-5 py-3 border-t border-slate-100 dark:border-slate-800 bg-slate-50/50 dark:bg-[#10151E] flex items-center justify-between gap-4 flex-wrap text-xs text-slate-500 dark:text-slate-400 shrink-0">
             <div className="flex items-center gap-4 flex-wrap">
               <span className="inline-flex items-center gap-1.5">
                 <span className="w-3.5 h-1.5 rounded-full bg-teal-600 dark:bg-teal-400" />
@@ -940,13 +1003,13 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
           </div>
         </section>
 
-        {/* Right: Unified Day Agenda Sheet (Single-Elevation, Zero Card Sandwiches) */}
-        <section className="lg:col-span-5 bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden lg:sticky lg:top-20">
-          {/* Editorial Date Header */}
-          <div className="p-5 border-b border-slate-100 dark:border-slate-800 space-y-4">
+        {/* Right: Equal-Height Selected Date + Classes & Attendance Panel (Never Overhangs Calendar) */}
+        <section className="lg:col-span-5 lg:h-0 lg:min-h-full bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden flex flex-col">
+          {/* Editorial Date Header (Fixed at Top of Panel) */}
+          <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-800 space-y-3 shrink-0">
             <div className="flex items-start justify-between gap-3">
-              <div className="flex items-baseline gap-3.5 min-w-0">
-                <span className="text-3xl sm:text-4xl font-bold font-mono tabular-nums tracking-tight text-slate-900 dark:text-slate-100 leading-none shrink-0">
+              <div className="flex items-baseline gap-3 min-w-0">
+                <span className="text-3xl font-bold font-mono tabular-nums tracking-tight text-slate-900 dark:text-slate-100 leading-none shrink-0">
                   {selectedDateHeading.dayPadded}
                 </span>
                 <div className="min-w-0 space-y-0.5">
@@ -975,7 +1038,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                       </>
                     )}
                   </div>
-                  <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 truncate">
+                  <h2 className="text-sm sm:text-base font-semibold text-slate-900 dark:text-slate-100 truncate">
                     {selectedDateHeading.weekday}, {selectedDateHeading.monthYear}
                   </h2>
                 </div>
@@ -1004,57 +1067,333 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
               </div>
             </div>
 
-            {/* Clean Inline Day Summary Line */}
-            <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 flex-wrap">
-              <div className="flex items-center gap-2 font-mono tabular-nums">
-                <span>
-                  {selectedDaySlots.length}{' '}
-                  <span className="font-sans">
-                    {selectedDaySlots.length === 1 ? 'class' : 'classes'}
-                  </span>
+            {/* Clean Inline Day Summary Line (Separated Learning vs Projects) */}
+            <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 flex-wrap font-mono tabular-nums">
+              <span>
+                {selectedDaySlots.length}{' '}
+                <span className="font-sans">
+                  {selectedDaySlots.length === 1 ? 'class' : 'classes'}
                 </span>
-                <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
-                  ·
+              </span>
+              <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                ·
+              </span>
+              <span>
+                {totalTasksOnSelectedDate}{' '}
+                <span className="font-sans">
+                  {totalTasksOnSelectedDate === 1 ? 'task' : 'tasks'}
                 </span>
-                <span>
-                  {totalTasksOnSelectedDate}{' '}
-                  <span className="font-sans">
-                    {totalTasksOnSelectedDate === 1 ? 'task' : 'tasks'}
-                  </span>
-                </span>
-                <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
-                  ·
-                </span>
-                <span
-                  className={
-                    selectedDayLoggedSeconds > 0
-                      ? 'text-teal-700 dark:text-teal-400 font-medium'
-                      : ''
-                  }
-                >
-                  {selectedDayLoggedSeconds > 0
-                    ? `${formatSecondsHuman(selectedDayLoggedSeconds)} studied`
-                    : '0m studied'}
-                </span>
-              </div>
+              </span>
+              <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                ·
+              </span>
+              <span
+                className={
+                  selectedDayTimeSplit.learning > 0
+                    ? 'text-teal-700 dark:text-teal-400 font-medium'
+                    : ''
+                }
+              >
+                Learn {formatSecondsHuman(selectedDayTimeSplit.learning)}
+              </span>
+              <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                ·
+              </span>
+              <span
+                className={
+                  selectedDayTimeSplit.project > 0
+                    ? 'text-indigo-700 dark:text-indigo-400 font-medium'
+                    : ''
+                }
+              >
+                Proj {formatSecondsHuman(selectedDayTimeSplit.project)}
+              </span>
+            </div>
+          </div>
+
+          {/* Classes & Attendance Subheader */}
+          <div className="px-5 py-2.5 bg-slate-50/70 dark:bg-[#10151E] border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2 flex-wrap shrink-0">
+            <div className="flex items-center gap-2">
+              <CalendarDays className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
+              <h3 className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                {isSelectedFuture ? 'Scheduled Classes' : 'Classes & Attendance'}
+              </h3>
             </div>
 
-            {/* Segmented Inspector Filter */}
+            {!isSelectedFuture && unmarkedSelectedSlots.length > 0 && (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onMarkAllDayStatus(
+                      selectedDate,
+                      unmarkedSelectedSlots.map((s) => ({
+                        slotId: s.id,
+                        subjectCode: s.subjectCode,
+                      })),
+                      'attended'
+                    )
+                  }
+                  className="inline-flex items-center gap-1 px-2 py-1 bg-teal-50 hover:bg-teal-100 dark:bg-teal-500/15 dark:hover:bg-teal-500/25 text-teal-800 dark:text-teal-300 text-[11px] font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Check className="w-3 h-3" />
+                  <span>Attended All</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onMarkAllDayStatus(
+                      selectedDate,
+                      unmarkedSelectedSlots.map((s) => ({
+                        slotId: s.id,
+                        subjectCode: s.subjectCode,
+                      })),
+                      'absent'
+                    )
+                  }
+                  className="px-2 py-1 bg-amber-50 hover:bg-amber-100 dark:bg-amber-500/15 dark:hover:bg-amber-500/25 text-amber-800 dark:text-amber-300 text-[11px] font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  Missed All
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Scrollable Classes List (Settles Neatly Inside Equal Height) */}
+          <div className="flex-1 min-h-0 overflow-y-auto">
+            {(selectedDayOverrides.length > 0 || selectedDayCancelRanges.length > 0) && (
+              <div className="px-5 py-2.5 bg-slate-50/40 dark:bg-[#0D1117]/40 border-b border-slate-100 dark:border-slate-800/80 space-y-1 text-xs">
+                {selectedDayOverrides.map((ov) => (
+                  <div key={ov.id} className="text-amber-800 dark:text-amber-300">
+                    Temporary override: <span className="font-medium">{ov.title}</span>
+                  </div>
+                ))}
+                {selectedDayCancelRanges.map((r) => {
+                  const label =
+                    r.subjectCode === 'ALL'
+                      ? 'All Classes'
+                      : subjectByCode.get(r.subjectCode)?.shortName || r.subjectCode;
+                  return (
+                    <div
+                      key={r.id}
+                      className="flex items-center gap-1.5 text-indigo-800 dark:text-indigo-300"
+                    >
+                      <CalendarOff className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        Cancelled range: <span className="font-medium">{label}</span>
+                        {r.reason ? ` · ${r.reason}` : ''}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {selectedDaySlots.length > 0 ? (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                {selectedDaySlots.map((slot) => {
+                  const subj = subjectByCode.get(slot.subjectCode);
+                  const attRec = attendanceByDateAndSlot.get(`${selectedDate}__${slot.id}`);
+                  const status = attRec?.status || null;
+                  const matchingRange = getMatchingCancellationRange(
+                    selectedDate,
+                    slot,
+                    timetable
+                  );
+                  const stats = subj ? subjectAttendanceMap.get(subj.code) : undefined;
+                  const slotColor = subj?.color || '#64748B';
+                  const timeRange = formatSlotTimeRange(slot.startSlot, slot.endSlot);
+
+                  return (
+                    <div
+                      key={slot.id}
+                      className={`px-5 py-3 space-y-2 transition-colors ${
+                        status === 'attended'
+                          ? 'bg-teal-50/30 dark:bg-teal-950/15'
+                          : status === 'absent'
+                          ? 'bg-amber-50/30 dark:bg-amber-950/10'
+                          : status === 'cancelled' || (isSelectedFuture && matchingRange)
+                          ? 'bg-indigo-50/30 dark:bg-indigo-950/15'
+                          : ''
+                      }`}
+                    >
+                      <div className="space-y-0.5">
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                            <span
+                              className="w-2 h-2 rounded-full shrink-0"
+                              style={{ backgroundColor: slotColor }}
+                            />
+                            <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                              {timeRange}
+                            </span>
+                            <span
+                              aria-hidden="true"
+                              className="text-slate-300 dark:text-slate-600"
+                            >
+                              ·
+                            </span>
+                            <span
+                              className="font-mono tabular-nums font-semibold"
+                              style={{ color: slotColor }}
+                            >
+                              {slot.subjectCode === 'MENTORING'
+                                ? 'Mentoring'
+                                : slot.subjectCode}
+                            </span>
+                            {slot.isLab && (
+                              <span className="text-slate-500 dark:text-slate-400">· Lab</span>
+                            )}
+                          </div>
+
+                          {subj && stats && stats.conducted > 0 && stats.percentage !== null && (
+                            <span
+                              className={`text-[11px] font-mono tabular-nums font-medium shrink-0 ${
+                                stats.isSafe
+                                  ? 'text-teal-700 dark:text-teal-400'
+                                  : 'text-amber-700 dark:text-amber-400'
+                              }`}
+                            >
+                              {stats.percentage}% ({stats.attended}/{stats.conducted})
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex items-baseline justify-between gap-2 pl-3.5">
+                          <span className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                            {subj?.name || slot.label || slot.subjectCode}
+                          </span>
+                          {slot.room && (
+                            <span className="text-[11px] text-slate-400 dark:text-slate-500 shrink-0">
+                              {slot.room}
+                            </span>
+                          )}
+                        </div>
+
+                        {isSelectedFuture && matchingRange && (
+                          <div className="text-xs text-indigo-700 dark:text-indigo-400 font-medium pl-3.5">
+                            Cancelled by range
+                          </div>
+                        )}
+                      </div>
+
+                      {!isSelectedFuture && subj && (
+                        <div className="pl-3.5">
+                          <div className="inline-flex items-center p-0.5 bg-slate-100/90 dark:bg-[#0D1117] border border-slate-200/80 dark:border-slate-800 rounded-lg">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onMarkClassAttendance(
+                                  selectedDate,
+                                  slot.id,
+                                  subj.code,
+                                  status === 'attended' ? null : 'attended'
+                                )
+                              }
+                              aria-pressed={status === 'attended'}
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                                status === 'attended'
+                                  ? 'bg-teal-700 dark:bg-teal-600 text-white shadow-xs'
+                                  : 'text-slate-600 dark:text-slate-400 hover:text-teal-800 dark:hover:text-teal-300'
+                              }`}
+                            >
+                              <Check className="w-3 h-3" />
+                              <span>Attended</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onMarkClassAttendance(
+                                  selectedDate,
+                                  slot.id,
+                                  subj.code,
+                                  status === 'absent' ? null : 'absent'
+                                )
+                              }
+                              aria-pressed={status === 'absent'}
+                              className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                                status === 'absent'
+                                  ? 'bg-amber-600 text-white shadow-xs'
+                                  : 'text-slate-600 dark:text-slate-400 hover:text-amber-800 dark:hover:text-amber-300'
+                              }`}
+                            >
+                              Missed
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onMarkClassAttendance(
+                                  selectedDate,
+                                  slot.id,
+                                  subj.code,
+                                  status === 'cancelled' ? null : 'cancelled'
+                                )
+                              }
+                              aria-pressed={status === 'cancelled'}
+                              className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                                status === 'cancelled'
+                                  ? 'bg-indigo-600 text-white shadow-xs'
+                                  : 'text-slate-600 dark:text-slate-400 hover:text-indigo-700 dark:hover:text-indigo-300'
+                              }`}
+                            >
+                              Cancelled
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="h-full min-h-[180px] px-6 py-8 flex flex-col items-center justify-center text-center space-y-1.5">
+                <CalendarDays className="w-5 h-5 text-slate-300 dark:text-slate-600" />
+                <p className="text-sm font-medium text-slate-600 dark:text-slate-300">
+                  No college classes scheduled
+                </p>
+                <p className="text-xs text-slate-400 dark:text-slate-500 max-w-xs">
+                  Use this open day for self-study, habits, revisions, or project milestones below.
+                </p>
+              </div>
+            )}
+          </div>
+        </section>
+      </div>
+
+      {/* Row 2: Side-by-Side Equal Panels — Tasks & Habits (Left) + Study & Project Logs (Right) */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-stretch">
+        {/* Left: Tasks, Habits, Projects & Revisions for Selected Date */}
+        <section className="bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-800 space-y-3 shrink-0">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <BookOpen className="w-4 h-4 text-teal-600 dark:text-teal-400 shrink-0" />
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                  Tasks for {formatReadableDate(selectedDate)}
+                </h3>
+              </div>
+              <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 shrink-0">
+                {isSelectedFuture ? `${totalTasksOnSelectedDate} planned` : `${totalTasksOnSelectedDate} total`}
+              </span>
+            </div>
+
             <div className="grid grid-cols-4 p-1 bg-slate-100 dark:bg-[#0D1117] border border-slate-200/80 dark:border-slate-800 rounded-lg text-xs">
               {(
                 [
-                  { id: 'all', label: 'All' },
-                  { id: 'classes', label: `Classes (${selectedDaySlots.length})` },
-                  { id: 'tasks', label: `Tasks (${totalTasksOnSelectedDate})` },
-                  { id: 'sessions', label: `Logs (${selectedDaySessions.length})` },
+                  { id: 'all', label: `All (${totalTasksOnSelectedDate})` },
+                  { id: 'classes', label: `Classes (${selectedDayClassTasks.length})` },
+                  { id: 'habits', label: `Habits (${habitsAndProjectsCount})` },
+                  { id: 'revisions', label: `LC (${selectedDayRevisions.length})` },
                 ] as const
               ).map((tab) => (
                 <button
                   key={tab.id}
                   type="button"
-                  onClick={() => setInspectorTab(tab.id)}
+                  onClick={() => setTaskFilter(tab.id)}
                   className={`py-1.5 px-1.5 rounded-md font-medium transition-colors cursor-pointer whitespace-nowrap truncate ${
-                    inspectorTab === tab.id
+                    taskFilter === tab.id
                       ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
                       : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
                   }`}
@@ -1065,508 +1404,54 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
             </div>
           </div>
 
-          {/* Inspector Content Body */}
-          <div className="divide-y divide-slate-200/80 dark:divide-slate-800">
-            {/* 1. Classes & Attendance Section */}
-            {showClassesSection && (
-              <div>
-                <div className="px-5 py-3 bg-slate-50/60 dark:bg-[#10151E] flex items-center justify-between gap-2 flex-wrap">
-                  <div className="flex items-center gap-2">
-                    <CalendarDays className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
-                    <h3 className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                      {isSelectedFuture ? 'Scheduled Classes' : 'Classes & Attendance'}
-                    </h3>
-                  </div>
+          <div className="flex-1">
+            {visibleTaskItemsCount > 0 ? (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                {/* Class Study Tasks */}
+                {showClassTasks &&
+                  selectedDayClassTasks.map((task) => {
+                    const isDone = task.completedDates.includes(selectedDate);
+                    const mode = task.dateModes?.[selectedDate] || 'learn';
+                    const loggedSecs =
+                      secondsByTaskAndForDate.get(`${task.id}__${selectedDate}`) || 0;
+                    const taskColor = getTaskColor(task);
+                    const classTopic = task.classTopics?.[selectedDate] || '';
+                    const isEditingTopic = editingTopicTaskId === task.id;
 
-                  {!isSelectedFuture && unmarkedSelectedSlots.length > 0 && (
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onMarkAllDayStatus(
-                            selectedDate,
-                            unmarkedSelectedSlots.map((s) => ({
-                              slotId: s.id,
-                              subjectCode: s.subjectCode,
-                            })),
-                            'attended'
-                          )
-                        }
-                        className="inline-flex items-center gap-1 px-2 py-1 bg-teal-50 hover:bg-teal-100 dark:bg-teal-500/15 dark:hover:bg-teal-500/25 text-teal-800 dark:text-teal-300 text-[11px] font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap"
-                      >
-                        <Check className="w-3 h-3" />
-                        <span>Attended All</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onMarkAllDayStatus(
-                            selectedDate,
-                            unmarkedSelectedSlots.map((s) => ({
-                              slotId: s.id,
-                              subjectCode: s.subjectCode,
-                            })),
-                            'absent'
-                          )
-                        }
-                        className="px-2 py-1 bg-amber-50 hover:bg-amber-100 dark:bg-amber-500/15 dark:hover:bg-amber-500/25 text-amber-800 dark:text-amber-300 text-[11px] font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap"
-                      >
-                        Missed All
-                      </button>
-                    </div>
-                  )}
-                </div>
-
-                {(selectedDayOverrides.length > 0 || selectedDayCancelRanges.length > 0) && (
-                  <div className="px-5 py-2.5 bg-slate-50/40 dark:bg-[#0D1117]/40 border-t border-slate-100 dark:border-slate-800/80 space-y-1 text-xs">
-                    {selectedDayOverrides.map((ov) => (
-                      <div key={ov.id} className="text-amber-800 dark:text-amber-300">
-                        Temporary override: <span className="font-medium">{ov.title}</span>
-                      </div>
-                    ))}
-                    {selectedDayCancelRanges.map((r) => {
-                      const label =
-                        r.subjectCode === 'ALL'
-                          ? 'All Classes'
-                          : subjectByCode.get(r.subjectCode)?.shortName || r.subjectCode;
-                      return (
-                        <div
-                          key={r.id}
-                          className="flex items-center gap-1.5 text-indigo-800 dark:text-indigo-300"
-                        >
-                          <CalendarOff className="w-3.5 h-3.5 shrink-0" />
-                          <span>
-                            Cancelled range: <span className="font-medium">{label}</span>
-                            {r.reason ? ` · ${r.reason}` : ''}
-                          </span>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {selectedDaySlots.length > 0 ? (
-                  <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                    {selectedDaySlots.map((slot) => {
-                      const subj = subjectByCode.get(slot.subjectCode);
-                      const attRec = attendanceByDateAndSlot.get(`${selectedDate}__${slot.id}`);
-                      const status = attRec?.status || null;
-                      const matchingRange = getMatchingCancellationRange(
-                        selectedDate,
-                        slot,
-                        timetable
-                      );
-                      const stats = subj ? subjectAttendanceMap.get(subj.code) : undefined;
-                      const slotColor = subj?.color || '#64748B';
-                      const timeRange = formatSlotTimeRange(slot.startSlot, slot.endSlot);
-
-                      return (
-                        <div
-                          key={slot.id}
-                          className={`px-5 py-3.5 space-y-2.5 transition-colors ${
-                            status === 'attended'
-                              ? 'bg-teal-50/30 dark:bg-teal-950/15'
-                              : status === 'absent'
-                              ? 'bg-amber-50/30 dark:bg-amber-950/10'
-                              : status === 'cancelled' || (isSelectedFuture && matchingRange)
-                              ? 'bg-indigo-50/30 dark:bg-indigo-950/15'
-                              : ''
-                          }`}
-                        >
-                          <div className="flex items-start justify-between gap-3">
-                            <div className="min-w-0 flex-1 space-y-0.5">
-                              <div className="flex items-center gap-1.5 text-xs flex-wrap">
-                                <span
-                                  className="w-2 h-2 rounded-full shrink-0"
-                                  style={{ backgroundColor: slotColor }}
-                                />
-                                <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                                  {timeRange}
-                                </span>
-                                <span
-                                  aria-hidden="true"
-                                  className="text-slate-300 dark:text-slate-600"
-                                >
-                                  ·
-                                </span>
-                                <span
-                                  className="font-mono tabular-nums font-semibold"
-                                  style={{ color: slotColor }}
-                                >
-                                  {slot.subjectCode === 'MENTORING'
-                                    ? 'Mentoring'
-                                    : slot.subjectCode}
-                                </span>
-                                {slot.isLab && (
-                                  <span className="text-slate-500 dark:text-slate-400">· Lab</span>
-                                )}
-                              </div>
-
-                              <div className="text-sm font-medium text-slate-900 dark:text-slate-100 pl-3.5">
-                                {subj?.name || slot.label || slot.subjectCode}
-                              </div>
-
-                              <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 flex-wrap pl-3.5">
-                                {slot.room && <span>{slot.room}</span>}
-                                {subj && stats && stats.conducted > 0 && stats.percentage !== null && (
-                                  <>
-                                    {slot.room && (
-                                      <span
-                                        aria-hidden="true"
-                                        className="text-slate-300 dark:text-slate-600"
-                                      >
-                                        ·
-                                      </span>
-                                    )}
-                                    <span
-                                      className={`font-mono tabular-nums font-medium ${
-                                        stats.isSafe
-                                          ? 'text-teal-700 dark:text-teal-400'
-                                          : 'text-amber-700 dark:text-amber-400'
-                                      }`}
-                                    >
-                                      {stats.percentage}% ({stats.attended}/{stats.conducted})
-                                    </span>
-                                  </>
-                                )}
-                                {isSelectedFuture && matchingRange && (
-                                  <>
-                                    <span
-                                      aria-hidden="true"
-                                      className="text-slate-300 dark:text-slate-600"
-                                    >
-                                      ·
-                                    </span>
-                                    <span className="text-indigo-700 dark:text-indigo-400 font-medium">
-                                      Cancelled by range
-                                    </span>
-                                  </>
-                                )}
-                              </div>
-                            </div>
-                          </div>
-
-                          {/* Sleek Unified Segmented Attendance Toggle */}
-                          {!isSelectedFuture && subj && (
-                            <div className="pl-3.5">
-                              <div className="inline-flex items-center p-0.5 bg-slate-100/90 dark:bg-[#0D1117] border border-slate-200/80 dark:border-slate-800 rounded-lg">
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    onMarkClassAttendance(
-                                      selectedDate,
-                                      slot.id,
-                                      subj.code,
-                                      status === 'attended' ? null : 'attended'
-                                    )
-                                  }
-                                  aria-pressed={status === 'attended'}
-                                  className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                                    status === 'attended'
-                                      ? 'bg-teal-700 dark:bg-teal-600 text-white shadow-xs'
-                                      : 'text-slate-600 dark:text-slate-400 hover:text-teal-800 dark:hover:text-teal-300'
-                                  }`}
-                                >
-                                  <Check className="w-3 h-3" />
-                                  <span>Attended</span>
-                                </button>
-
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    onMarkClassAttendance(
-                                      selectedDate,
-                                      slot.id,
-                                      subj.code,
-                                      status === 'absent' ? null : 'absent'
-                                    )
-                                  }
-                                  aria-pressed={status === 'absent'}
-                                  className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                                    status === 'absent'
-                                      ? 'bg-amber-600 text-white shadow-xs'
-                                      : 'text-slate-600 dark:text-slate-400 hover:text-amber-800 dark:hover:text-amber-300'
-                                  }`}
-                                >
-                                  Missed
-                                </button>
-
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    onMarkClassAttendance(
-                                      selectedDate,
-                                      slot.id,
-                                      subj.code,
-                                      status === 'cancelled' ? null : 'cancelled'
-                                    )
-                                  }
-                                  aria-pressed={status === 'cancelled'}
-                                  className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                                    status === 'cancelled'
-                                      ? 'bg-indigo-600 text-white shadow-xs'
-                                      : 'text-slate-600 dark:text-slate-400 hover:text-indigo-700 dark:hover:text-indigo-300'
-                                  }`}
-                                >
-                                  Cancelled
-                                </button>
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <div className="px-5 py-4 text-xs text-slate-500 dark:text-slate-400">
-                    No college classes scheduled on this day.
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* 2. Tasks Section (Class Tasks + Habits + Projects + One-Time + Revisions) */}
-            {showTasksSection && (
-              <div>
-                <div className="px-5 py-3 bg-slate-50/60 dark:bg-[#10151E] flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <BookOpen className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
-                    <h3 className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                      Tasks for {formatReadableDate(selectedDate)}
-                    </h3>
-                  </div>
-                  {isSelectedFuture && (
-                    <span className="text-[11px] text-slate-400 dark:text-slate-500">Planned</span>
-                  )}
-                </div>
-
-                {totalTasksOnSelectedDate > 0 ? (
-                  <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                    {/* 2a. Timetable Class Study Tasks */}
-                    {selectedDayClassTasks.map((task) => {
-                      const isDone = task.completedDates.includes(selectedDate);
-                      const mode = task.dateModes?.[selectedDate] || 'learn';
-                      const loggedSecs =
-                        secondsByTaskAndForDate.get(`${task.id}__${selectedDate}`) || 0;
-                      const taskColor = getTaskColor(task);
-                      const classTopic = task.classTopics?.[selectedDate] || '';
-                      const isEditingTopic = editingTopicTaskId === task.id;
-
-                      return (
-                        <div key={task.id} className="px-5 py-3.5 space-y-2">
-                          <div className="flex items-start justify-between gap-3">
-                            <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                              <button
-                                type="button"
-                                onClick={() => onToggleCompleteDate(task.id, selectedDate)}
-                                className="mt-0.5 text-slate-400 hover:text-teal-600 dark:hover:text-teal-400 transition-colors cursor-pointer shrink-0"
-                                aria-label={
-                                  isDone
-                                    ? `Unmark ${task.title}`
-                                    : `Mark ${task.title} complete for ${selectedDate}`
-                                }
-                              >
-                                {isDone ? (
-                                  <CheckCircle2 className="w-4.5 h-4.5 text-teal-600 dark:text-teal-400" />
-                                ) : (
-                                  <Circle className="w-4.5 h-4.5" />
-                                )}
-                              </button>
-
-                              <div className="min-w-0 flex-1 space-y-0.5">
-                                <div className="flex items-center gap-1.5 flex-wrap">
-                                  <span
-                                    className="w-2 h-2 rounded-full shrink-0"
-                                    style={{ backgroundColor: taskColor }}
-                                  />
-                                  {task.courseCode && (
-                                    <span
-                                      className="text-[11px] font-mono tabular-nums font-semibold"
-                                      style={{ color: taskColor }}
-                                    >
-                                      {task.courseCode}
-                                    </span>
-                                  )}
-                                  <span
-                                    className={`text-sm font-medium ${
-                                      isDone
-                                        ? 'line-through text-slate-400 dark:text-slate-500'
-                                        : 'text-slate-900 dark:text-slate-100'
-                                    }`}
-                                  >
-                                    {task.title}
-                                  </span>
-                                </div>
-
-                                <div className="flex items-center gap-1.5 text-xs flex-wrap">
-                                  {mode === 'catchup' ? (
-                                    <span className="font-medium text-amber-700 dark:text-amber-400">
-                                      Collect notes &amp; catch up · Missed class
-                                    </span>
-                                  ) : mode === 'revise' ? (
-                                    <span className="font-medium text-indigo-700 dark:text-indigo-400">
-                                      Revise previous topics · Class cancelled
-                                    </span>
-                                  ) : (
-                                    <span className="font-medium text-teal-700 dark:text-teal-400">
-                                      Learn topic &amp; make notes
-                                    </span>
-                                  )}
-                                  <span
-                                    aria-hidden="true"
-                                    className="text-slate-300 dark:text-slate-600"
-                                  >
-                                    ·
-                                  </span>
-                                  <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                                    {loggedSecs > 0
-                                      ? `${formatMinutesCompact(
-                                          loggedSecs / 60
-                                        )} / ${formatMinutesCompact(task.targetMinutes)}`
-                                      : formatMinutesCompact(task.targetMinutes)}
-                                  </span>
-                                </div>
-
-                                {/* Inline topic capture */}
-                                {isEditingTopic ? (
-                                  <form
-                                    onSubmit={(e) => {
-                                      e.preventDefault();
-                                      onUpdateClassTopic(task.id, selectedDate, topicDraft.trim());
-                                      setEditingTopicTaskId(null);
-                                    }}
-                                    className="flex items-center gap-1.5 pt-1"
-                                  >
-                                    <input
-                                      type="text"
-                                      autoFocus
-                                      value={topicDraft}
-                                      onChange={(e) => setTopicDraft(e.target.value)}
-                                      placeholder={
-                                        mode === 'catchup'
-                                          ? 'Topics taught in missed class...'
-                                          : mode === 'revise'
-                                          ? 'Topics revised...'
-                                          : 'Topic taught in class...'
-                                      }
-                                      className="flex-1 bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-md px-2 py-1 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-teal-500"
-                                    />
-                                    <button
-                                      type="submit"
-                                      className="px-2 py-1 bg-teal-700 hover:bg-teal-600 text-white text-[11px] font-medium rounded-md cursor-pointer"
-                                    >
-                                      Save
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => setEditingTopicTaskId(null)}
-                                      className="px-1.5 py-1 text-[11px] text-slate-500 hover:text-slate-800 dark:text-slate-400 cursor-pointer"
-                                    >
-                                      Cancel
-                                    </button>
-                                  </form>
-                                ) : classTopic ? (
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setTopicDraft(classTopic);
-                                      setEditingTopicTaskId(task.id);
-                                    }}
-                                    className="text-xs text-slate-600 dark:text-slate-300 hover:text-teal-700 dark:hover:text-teal-400 cursor-pointer text-left pt-0.5"
-                                  >
-                                    <span className="text-slate-400 dark:text-slate-500">
-                                      Topic:{' '}
-                                    </span>
-                                    <span className="font-medium">{classTopic}</span>
-                                  </button>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setTopicDraft('');
-                                      setEditingTopicTaskId(task.id);
-                                    }}
-                                    className="text-[11px] text-slate-400 hover:text-teal-700 dark:hover:text-teal-400 cursor-pointer pt-0.5"
-                                  >
-                                    {mode === 'catchup'
-                                      ? '+ Note missed class topics'
-                                      : mode === 'revise'
-                                      ? '+ Note topics revised'
-                                      : '+ Note topic taught'}
-                                  </button>
-                                )}
-                              </div>
-                            </div>
-
-                            {!isSelectedFuture && (
-                              <div className="flex items-center gap-1 shrink-0">
-                                <button
-                                  type="button"
-                                  onClick={() => onFocusTaskOnDate(task.id, selectedDate)}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 bg-slate-100 hover:bg-teal-50 dark:bg-slate-800 dark:hover:bg-teal-500/15 text-slate-700 hover:text-teal-800 dark:text-slate-200 dark:hover:text-teal-300 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap"
-                                  title="Focus on this task"
-                                >
-                                  <Play className="w-3 h-3 fill-current" />
-                                  <span>Focus</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => onOpenManualLog(task.id, selectedDate)}
-                                  className="px-2 py-1 text-xs font-medium text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
-                                >
-                                  + Log
-                                </button>
-                              </div>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
-
-                    {/* 2b. Daily & Custom Repeating Habits */}
-                    {selectedDayManualHabits.map((task) => {
-                      const isDone = task.completedDates.includes(selectedDate);
-                      const loggedSecs =
-                        secondsByTaskAndForDate.get(`${task.id}__${selectedDate}`) || 0;
-                      const taskColor = getTaskColor(task);
-
-                      return (
-                        <div
-                          key={task.id}
-                          className="px-5 py-3 flex items-start justify-between gap-3"
-                        >
+                    return (
+                      <div key={task.id} className="px-5 py-3.5 space-y-2">
+                        <div className="flex items-start justify-between gap-3">
                           <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                            {!isSelectedFuture ? (
-                              <button
-                                type="button"
-                                onClick={() => onToggleCompleteDate(task.id, selectedDate)}
-                                className="mt-0.5 text-slate-400 hover:text-teal-600 dark:hover:text-teal-400 transition-colors cursor-pointer shrink-0"
-                                aria-label={
-                                  isDone
-                                    ? `Unmark ${task.title}`
-                                    : `Mark ${task.title} complete for ${selectedDate}`
-                                }
-                              >
-                                {isDone ? (
-                                  <CheckCircle2 className="w-4.5 h-4.5 text-teal-600 dark:text-teal-400" />
-                                ) : (
-                                  <Circle className="w-4.5 h-4.5" />
-                                )}
-                              </button>
-                            ) : (
-                              <span
-                                className="mt-1.5 w-2.5 h-2.5 rounded-full shrink-0"
-                                style={{ backgroundColor: taskColor }}
-                              />
-                            )}
+                            <button
+                              type="button"
+                              onClick={() => onToggleCompleteDate(task.id, selectedDate)}
+                              className="mt-0.5 text-slate-400 hover:text-teal-600 dark:hover:text-teal-400 transition-colors cursor-pointer shrink-0"
+                              aria-label={
+                                isDone
+                                  ? `Unmark ${task.title}`
+                                  : `Mark ${task.title} complete for ${selectedDate}`
+                              }
+                            >
+                              {isDone ? (
+                                <CheckCircle2 className="w-4.5 h-4.5 text-teal-600 dark:text-teal-400" />
+                              ) : (
+                                <Circle className="w-4.5 h-4.5" />
+                              )}
+                            </button>
 
                             <div className="min-w-0 flex-1 space-y-0.5">
                               <div className="flex items-center gap-1.5 flex-wrap">
-                                {!isSelectedFuture && (
+                                <span
+                                  className="w-2 h-2 rounded-full shrink-0"
+                                  style={{ backgroundColor: taskColor }}
+                                />
+                                {task.courseCode && (
                                   <span
-                                    className="w-2 h-2 rounded-full shrink-0"
-                                    style={{ backgroundColor: taskColor }}
-                                  />
+                                    className="text-[11px] font-mono tabular-nums font-semibold"
+                                    style={{ color: taskColor }}
+                                  >
+                                    {task.courseCode}
+                                  </span>
                                 )}
                                 <span
                                   className={`text-sm font-medium ${
@@ -1578,25 +1463,103 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                                   {task.title}
                                 </span>
                               </div>
-                              <div className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 flex-wrap">
-                                <span className="inline-flex items-center gap-1">
-                                  <Repeat className="w-3 h-3" />
-                                  <span>{formatScheduleLabel(task)}</span>
-                                </span>
+
+                              <div className="flex items-center gap-1.5 text-xs flex-wrap">
+                                {mode === 'catchup' ? (
+                                  <span className="font-medium text-amber-700 dark:text-amber-400">
+                                    Collect notes &amp; catch up · Missed class
+                                  </span>
+                                ) : mode === 'revise' ? (
+                                  <span className="font-medium text-indigo-700 dark:text-indigo-400">
+                                    Revise previous topics · Class cancelled
+                                  </span>
+                                ) : (
+                                  <span className="font-medium text-teal-700 dark:text-teal-400">
+                                    Learn topic &amp; make notes
+                                  </span>
+                                )}
                                 <span
                                   aria-hidden="true"
                                   className="text-slate-300 dark:text-slate-600"
                                 >
                                   ·
                                 </span>
-                                <span className="font-mono tabular-nums">
+                                <span className="font-mono tabular-nums text-slate-500 dark:text-slate-400">
                                   {loggedSecs > 0
                                     ? `${formatMinutesCompact(
                                         loggedSecs / 60
                                       )} / ${formatMinutesCompact(task.targetMinutes)}`
-                                    : `Target ${formatMinutesCompact(task.targetMinutes)}`}
+                                    : formatMinutesCompact(task.targetMinutes)}
                                 </span>
                               </div>
+
+                              {isEditingTopic ? (
+                                <form
+                                  onSubmit={(e) => {
+                                    e.preventDefault();
+                                    onUpdateClassTopic(task.id, selectedDate, topicDraft.trim());
+                                    setEditingTopicTaskId(null);
+                                  }}
+                                  className="flex items-center gap-1.5 pt-1"
+                                >
+                                  <input
+                                    type="text"
+                                    autoFocus
+                                    value={topicDraft}
+                                    onChange={(e) => setTopicDraft(e.target.value)}
+                                    placeholder={
+                                      mode === 'catchup'
+                                        ? 'Topics taught in missed class...'
+                                        : mode === 'revise'
+                                        ? 'Topics revised...'
+                                        : 'Topic taught in class...'
+                                    }
+                                    className="flex-1 bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-md px-2 py-1 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-teal-500"
+                                  />
+                                  <button
+                                    type="submit"
+                                    className="px-2 py-1 bg-teal-700 hover:bg-teal-600 text-white text-[11px] font-medium rounded-md cursor-pointer"
+                                  >
+                                    Save
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingTopicTaskId(null)}
+                                    className="px-1.5 py-1 text-[11px] text-slate-500 hover:text-slate-800 dark:text-slate-400 cursor-pointer"
+                                  >
+                                    Cancel
+                                  </button>
+                                </form>
+                              ) : classTopic ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setTopicDraft(classTopic);
+                                    setEditingTopicTaskId(task.id);
+                                  }}
+                                  className="text-xs text-slate-600 dark:text-slate-300 hover:text-teal-700 dark:hover:text-teal-400 cursor-pointer text-left pt-0.5"
+                                >
+                                  <span className="text-slate-400 dark:text-slate-500">
+                                    Topic:{' '}
+                                  </span>
+                                  <span className="font-medium">{classTopic}</span>
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setTopicDraft('');
+                                    setEditingTopicTaskId(task.id);
+                                  }}
+                                  className="text-[11px] text-slate-400 hover:text-teal-700 dark:hover:text-teal-400 cursor-pointer pt-0.5"
+                                >
+                                  {mode === 'catchup'
+                                    ? '+ Note missed class topics'
+                                    : mode === 'revise'
+                                    ? '+ Note topics revised'
+                                    : '+ Note topic taught'}
+                                </button>
+                              )}
                             </div>
                           </div>
 
@@ -1606,6 +1569,7 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                                 type="button"
                                 onClick={() => onFocusTaskOnDate(task.id, selectedDate)}
                                 className="inline-flex items-center gap-1 px-2.5 py-1 bg-slate-100 hover:bg-teal-50 dark:bg-slate-800 dark:hover:bg-teal-500/15 text-slate-700 hover:text-teal-800 dark:text-slate-200 dark:hover:text-teal-300 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                                title="Focus on this task"
                               >
                                 <Play className="w-3 h-3 fill-current" />
                                 <span>Focus</span>
@@ -1620,95 +1584,34 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                             </div>
                           )}
                         </div>
-                      );
-                    })}
+                      </div>
+                    );
+                  })}
 
-                    {/* 2c. Projects Scheduled or Worked on Selected Date */}
-                    {selectedDayProjects.map((project) => {
-                      const projTaskId = getProjectTaskId(project.id);
-                      const loggedSecs = sessions
-                        .filter(
-                          (s) =>
-                            s.taskId === projTaskId &&
-                            (s.date === selectedDate || s.forDate === selectedDate)
-                        )
-                        .reduce((sum, s) => sum + s.durationSeconds, 0);
+                {/* Repeating Manual Habits */}
+                {showHabitsAndProjects &&
+                  selectedDayManualHabits.map((task) => {
+                    const isDone = task.completedDates.includes(selectedDate);
+                    const loggedSecs =
+                      secondsByTaskAndForDate.get(`${task.id}__${selectedDate}`) || 0;
+                    const taskColor = getTaskColor(task);
 
-                      return (
-                        <div
-                          key={project.id}
-                          className="px-5 py-3 flex items-start justify-between gap-3"
-                        >
-                          <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                            <FolderKanban
-                              className="w-4 h-4 mt-0.5 shrink-0"
-                              style={{ color: project.color }}
-                            />
-                            <div className="min-w-0 flex-1 space-y-0.5">
-                              <div className="flex items-center gap-1.5 flex-wrap">
-                                <span
-                                  className="w-2 h-2 rounded-full shrink-0"
-                                  style={{ backgroundColor: project.color }}
-                                />
-                                <span className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                                  {project.name}
-                                </span>
-                              </div>
-                              <div className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 flex-wrap">
-                                <span>Project · {formatProjectScheduleLabel(project)}</span>
-                                <span
-                                  aria-hidden="true"
-                                  className="text-slate-300 dark:text-slate-600"
-                                >
-                                  ·
-                                </span>
-                                <span className="font-mono tabular-nums">
-                                  {loggedSecs > 0
-                                    ? `${formatSecondsHuman(loggedSecs)} logged`
-                                    : `Target ${formatMinutesCompact(
-                                        project.defaultTargetMinutes
-                                      )}`}
-                                </span>
-                              </div>
-                            </div>
-                          </div>
-
-                          {!isSelectedFuture && (
-                            <div className="flex items-center gap-1 shrink-0">
-                              <button
-                                type="button"
-                                onClick={() => onFocusProject(project.id)}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 bg-slate-100 hover:bg-teal-50 dark:bg-slate-800 dark:hover:bg-teal-500/15 text-slate-700 hover:text-teal-800 dark:text-slate-200 dark:hover:text-teal-300 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap"
-                              >
-                                <Play className="w-3 h-3 fill-current" />
-                                <span>Focus</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => onOpenManualLog(projTaskId, selectedDate)}
-                                className="px-2 py-1 text-xs font-medium text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
-                              >
-                                + Log
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-
-                    {/* 2d. One-time tasks */}
-                    {selectedDayOneTimeTasks.map((task) => {
-                      const isDone = task.completedDates.includes(selectedDate);
-                      return (
-                        <div
-                          key={task.id}
-                          className="px-5 py-3 flex items-center justify-between gap-3"
-                        >
-                          <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                    return (
+                      <div
+                        key={task.id}
+                        className="px-5 py-3 flex items-start justify-between gap-3"
+                      >
+                        <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                          {!isSelectedFuture ? (
                             <button
                               type="button"
                               onClick={() => onToggleCompleteDate(task.id, selectedDate)}
                               className="mt-0.5 text-slate-400 hover:text-teal-600 dark:hover:text-teal-400 transition-colors cursor-pointer shrink-0"
+                              aria-label={
+                                isDone
+                                  ? `Unmark ${task.title}`
+                                  : `Mark ${task.title} complete for ${selectedDate}`
+                              }
                             >
                               {isDone ? (
                                 <CheckCircle2 className="w-4.5 h-4.5 text-teal-600 dark:text-teal-400" />
@@ -1716,8 +1619,22 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                                 <Circle className="w-4.5 h-4.5" />
                               )}
                             </button>
-                            <div className="min-w-0">
-                              <div
+                          ) : (
+                            <span
+                              className="mt-1.5 w-2.5 h-2.5 rounded-full shrink-0"
+                              style={{ backgroundColor: taskColor }}
+                            />
+                          )}
+
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {!isSelectedFuture && (
+                                <span
+                                  className="w-2 h-2 rounded-full shrink-0"
+                                  style={{ backgroundColor: taskColor }}
+                                />
+                              )}
+                              <span
                                 className={`text-sm font-medium ${
                                   isDone
                                     ? 'line-through text-slate-400 dark:text-slate-500'
@@ -1725,114 +1642,367 @@ export const CalendarView: React.FC<CalendarViewProps> = ({
                                 }`}
                               >
                                 {task.title}
-                              </div>
-                              <div className="text-xs text-slate-500 dark:text-slate-400">
-                                {task.category} · One-time ·{' '}
-                                {formatMinutesCompact(task.targetMinutes)}
-                              </div>
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    })}
-
-                    {/* 2e. LeetCode Revisions Due */}
-                    {selectedDayRevisions.map((problem) => (
-                      <div
-                        key={problem.id}
-                        className="px-5 py-3 flex items-center justify-between gap-3 bg-teal-50/20 dark:bg-teal-950/10"
-                      >
-                        <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                          <RotateCcw className="w-4 h-4 text-teal-600 dark:text-teal-400 mt-0.5 shrink-0" />
-                          <div className="min-w-0 space-y-0.5">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <span className="font-mono tabular-nums text-xs font-semibold text-teal-700 dark:text-teal-400">
-                                LC #{problem.problemNumber}
                               </span>
-                              {problem.title && (
-                                <span className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
-                                  {problem.title}
-                                </span>
-                              )}
                             </div>
-                            <div className="text-xs text-slate-500 dark:text-slate-400">
-                              Spaced revision · {problem.difficulty} · {problem.intervalDays}d cycle
+                            <div className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 flex-wrap">
+                              <span className="inline-flex items-center gap-1">
+                                <Repeat className="w-3 h-3" />
+                                <span>{formatScheduleLabel(task)}</span>
+                              </span>
+                              <span
+                                aria-hidden="true"
+                                className="text-slate-300 dark:text-slate-600"
+                              >
+                                ·
+                              </span>
+                              <span className="font-mono tabular-nums">
+                                {loggedSecs > 0
+                                  ? `${formatMinutesCompact(
+                                      loggedSecs / 60
+                                    )} / ${formatMinutesCompact(task.targetMinutes)}`
+                                  : `Target ${formatMinutesCompact(task.targetMinutes)}`}
+                              </span>
                             </div>
                           </div>
                         </div>
 
                         {!isSelectedFuture && (
-                          <button
-                            type="button"
-                            onClick={() => onSelectRevisionProblem(problem)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 bg-slate-100 hover:bg-teal-50 dark:bg-slate-800 dark:hover:bg-teal-500/15 text-slate-700 hover:text-teal-800 dark:text-slate-200 dark:hover:text-teal-300 text-xs font-medium rounded-lg transition-colors cursor-pointer shrink-0 whitespace-nowrap"
-                          >
-                            <Play className="w-3 h-3 fill-current" />
-                            <span>Focus</span>
-                          </button>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => onFocusTaskOnDate(task.id, selectedDate)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 bg-slate-100 hover:bg-teal-50 dark:bg-slate-800 dark:hover:bg-teal-500/15 text-slate-700 hover:text-teal-800 dark:text-slate-200 dark:hover:text-teal-300 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                            >
+                              <Play className="w-3 h-3 fill-current" />
+                              <span>Focus</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onOpenManualLog(task.id, selectedDate)}
+                              className="px-2 py-1 text-xs font-medium text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                            >
+                              + Log
+                            </button>
+                          </div>
                         )}
                       </div>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="px-5 py-4 text-xs text-slate-500 dark:text-slate-400">
-                    {!isSelectedFuture && selectedDaySlots.length > 0
-                      ? 'No study tasks generated yet for this day. Mark classes Attended, Missed, or Cancelled above to auto-generate class tasks.'
-                      : 'No tasks scheduled for this date.'}
-                  </div>
-                )}
-              </div>
-            )}
+                    );
+                  })}
 
-            {/* 3. Logged Study Sessions Section */}
-            {showSessionsSection &&
-              (selectedDaySessions.length > 0 || inspectorTab === 'sessions') && (
-                <div>
-                  <div className="px-5 py-3 bg-slate-50/60 dark:bg-[#10151E] flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <Clock className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
-                      <h3 className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                        Study Sessions
-                      </h3>
-                    </div>
-                    <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                      {selectedDaySessions.length}
-                    </span>
-                  </div>
+                {/* Projects Scheduled or Worked on Selected Date */}
+                {showHabitsAndProjects &&
+                  selectedDayProjects.map((project) => {
+                    const projTaskId = getProjectTaskId(project.id);
+                    const loggedSecs = sessions
+                      .filter(
+                        (s) =>
+                          s.taskId === projTaskId &&
+                          (s.date === selectedDate || s.forDate === selectedDate)
+                      )
+                      .reduce((sum, s) => sum + s.durationSeconds, 0);
 
-                  {selectedDaySessions.length > 0 ? (
-                    <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                      {selectedDaySessions.map((session) => (
-                        <div
-                          key={session.id}
-                          className="px-5 py-2.5 flex items-center justify-between gap-3 text-xs"
-                        >
-                          <div className="min-w-0">
-                            <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
-                              {session.taskTitle}
+                    return (
+                      <div
+                        key={project.id}
+                        className="px-5 py-3 flex items-start justify-between gap-3"
+                      >
+                        <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                          <FolderKanban
+                            className="w-4 h-4 mt-0.5 shrink-0"
+                            style={{ color: project.color }}
+                          />
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span
+                                className="w-2 h-2 rounded-full shrink-0"
+                                style={{ backgroundColor: project.color }}
+                              />
+                              <span className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                                {project.name}
+                              </span>
                             </div>
-                            <div className="text-slate-500 dark:text-slate-400 truncate">
-                              {session.forDate && session.forDate !== session.date
-                                ? session.date === selectedDate
-                                  ? `Applied to ${formatMonthDay(session.forDate)}`
-                                  : `Studied on ${formatMonthDay(session.date)}`
-                                : session.category}
-                              {session.note ? ` · ${session.note}` : ''}
+                            <div className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 flex-wrap">
+                              <span className="text-indigo-700 dark:text-indigo-400 font-medium">
+                                Project
+                              </span>
+                              <span
+                                aria-hidden="true"
+                                className="text-slate-300 dark:text-slate-600"
+                              >
+                                ·
+                              </span>
+                              <span>{formatProjectScheduleLabel(project)}</span>
+                              <span
+                                aria-hidden="true"
+                                className="text-slate-300 dark:text-slate-600"
+                              >
+                                ·
+                              </span>
+                              <span className="font-mono tabular-nums">
+                                {loggedSecs > 0
+                                  ? `${formatSecondsHuman(loggedSecs)} logged`
+                                  : `Target ${formatMinutesCompact(
+                                      project.defaultTargetMinutes
+                                    )}`}
+                              </span>
                             </div>
                           </div>
-                          <span className="font-mono tabular-nums font-medium text-teal-700 dark:text-teal-400 shrink-0">
-                            {formatSecondsHuman(session.durationSeconds)}
+                        </div>
+
+                        {!isSelectedFuture && (
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => onFocusProject(project.id)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 bg-slate-100 hover:bg-indigo-50 dark:bg-slate-800 dark:hover:bg-indigo-500/15 text-slate-700 hover:text-indigo-800 dark:text-slate-200 dark:hover:text-indigo-300 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                            >
+                              <Play className="w-3 h-3 fill-current" />
+                              <span>Focus</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onOpenManualLog(projTaskId, selectedDate)}
+                              className="px-2 py-1 text-xs font-medium text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                            >
+                              + Log
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+
+                {/* One-time tasks */}
+                {showHabitsAndProjects &&
+                  selectedDayOneTimeTasks.map((task) => {
+                    const isDone = task.completedDates.includes(selectedDate);
+                    return (
+                      <div
+                        key={task.id}
+                        className="px-5 py-3 flex items-center justify-between gap-3"
+                      >
+                        <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                          <button
+                            type="button"
+                            onClick={() => onToggleCompleteDate(task.id, selectedDate)}
+                            className="mt-0.5 text-slate-400 hover:text-teal-600 dark:hover:text-teal-400 transition-colors cursor-pointer shrink-0"
+                          >
+                            {isDone ? (
+                              <CheckCircle2 className="w-4.5 h-4.5 text-teal-600 dark:text-teal-400" />
+                            ) : (
+                              <Circle className="w-4.5 h-4.5" />
+                            )}
+                          </button>
+                          <div className="min-w-0">
+                            <div
+                              className={`text-sm font-medium ${
+                                isDone
+                                  ? 'line-through text-slate-400 dark:text-slate-500'
+                                  : 'text-slate-900 dark:text-slate-100'
+                              }`}
+                            >
+                              {task.title}
+                            </div>
+                            <div className="text-xs text-slate-500 dark:text-slate-400">
+                              {task.category} · One-time ·{' '}
+                              {formatMinutesCompact(task.targetMinutes)}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                {/* LeetCode Revisions Due */}
+                {showRevisions &&
+                  selectedDayRevisions.map((problem) => (
+                    <div
+                      key={problem.id}
+                      className="px-5 py-3 flex items-center justify-between gap-3 bg-teal-50/20 dark:bg-teal-950/10"
+                    >
+                      <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                        <RotateCcw className="w-4 h-4 text-teal-600 dark:text-teal-400 mt-0.5 shrink-0" />
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="font-mono tabular-nums text-xs font-semibold text-teal-700 dark:text-teal-400">
+                              LC #{problem.problemNumber}
+                            </span>
+                            {problem.title && (
+                              <span className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                                {problem.title}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-xs text-slate-500 dark:text-slate-400">
+                            Spaced revision · {problem.difficulty} · {problem.intervalDays}d cycle
+                          </div>
+                        </div>
+                      </div>
+
+                      {!isSelectedFuture && (
+                        <button
+                          type="button"
+                          onClick={() => onSelectRevisionProblem(problem)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 bg-slate-100 hover:bg-teal-50 dark:bg-slate-800 dark:hover:bg-teal-500/15 text-slate-700 hover:text-teal-800 dark:text-slate-200 dark:hover:text-teal-300 text-xs font-medium rounded-lg transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+                        >
+                          <Play className="w-3 h-3 fill-current" />
+                          <span>Focus</span>
+                        </button>
+                      )}
+                    </div>
+                  ))}
+              </div>
+            ) : (
+              <div className="px-6 py-10 text-center space-y-1">
+                <p className="text-sm font-medium text-slate-600 dark:text-slate-300">
+                  No matching tasks for {formatReadableDate(selectedDate)}
+                </p>
+                <p className="text-xs text-slate-400 dark:text-slate-500 max-w-sm mx-auto">
+                  {!isSelectedFuture && selectedDaySlots.length > 0 && taskFilter !== 'revisions'
+                    ? 'Mark classes Attended, Missed, or Cancelled above to auto-generate study tasks.'
+                    : 'Switch filter tabs or pick another date on the calendar.'}
+                </p>
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* Right: Learning vs Projects Breakdown & Session Logs for Selected Date */}
+        <section className="bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden flex flex-col">
+          <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-800 space-y-3 shrink-0">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Clock className="w-4 h-4 text-teal-600 dark:text-teal-400 shrink-0" />
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                  Study &amp; Project Logs
+                </h3>
+              </div>
+              <span className="text-xs font-mono tabular-nums font-medium text-slate-700 dark:text-slate-300 shrink-0">
+                {formatSecondsHuman(selectedDayTimeSplit.total)} total
+              </span>
+            </div>
+
+            {/* Separated Learning vs Projects Day Bar */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-3 text-xs font-mono tabular-nums">
+                <span className="inline-flex items-center gap-1.5 text-teal-700 dark:text-teal-400 font-medium">
+                  <span className="w-2 h-2 rounded-full bg-teal-600 dark:bg-teal-400" />
+                  <span>Learning {formatSecondsHuman(selectedDayTimeSplit.learning)}</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5 text-indigo-700 dark:text-indigo-400 font-medium">
+                  <span className="w-2 h-2 rounded-full bg-indigo-600 dark:bg-indigo-400" />
+                  <span>Projects {formatSecondsHuman(selectedDayTimeSplit.project)}</span>
+                </span>
+              </div>
+
+              <div className="w-full h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden flex">
+                {selectedDayTimeSplit.learning > 0 && (
+                  <div
+                    className="h-full bg-teal-600 dark:bg-teal-400 transition-all duration-300"
+                    style={{ width: `${selectedDayTimeSplit.learningPct}%` }}
+                  />
+                )}
+                {selectedDayTimeSplit.project > 0 && (
+                  <div
+                    className="h-full bg-indigo-600 dark:bg-indigo-400 transition-all duration-300"
+                    style={{ width: `${selectedDayTimeSplit.projectPct}%` }}
+                  />
+                )}
+              </div>
+            </div>
+
+            {/* Scope Filter Tabs for Day Sessions */}
+            <div className="grid grid-cols-3 p-1 bg-slate-100 dark:bg-[#0D1117] border border-slate-200/80 dark:border-slate-800 rounded-lg text-xs">
+              {(
+                [
+                  { id: 'all', label: `All (${selectedDaySessions.length})` },
+                  { id: 'learning', label: 'Learning' },
+                  { id: 'projects', label: 'Projects' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setLogFilter(tab.id)}
+                  className={`py-1.5 px-2 rounded-md font-medium transition-colors cursor-pointer whitespace-nowrap truncate ${
+                    logFilter === tab.id
+                      ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex-1">
+            {visibleSessions.length > 0 ? (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                {visibleSessions.map((session) => {
+                  const isProj = isProjectSession(session, projectTaskIdSet);
+                  return (
+                    <div
+                      key={session.id}
+                      className="px-5 py-3 flex items-center justify-between gap-3 text-xs"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`w-2 h-2 rounded-full shrink-0 ${
+                              isProj
+                                ? 'bg-indigo-600 dark:bg-indigo-400'
+                                : 'bg-teal-600 dark:bg-teal-400'
+                            }`}
+                          />
+                          <span className="font-medium text-sm text-slate-900 dark:text-slate-100 truncate">
+                            {session.taskTitle}
                           </span>
                         </div>
-                      ))}
+                        <div className="text-slate-500 dark:text-slate-400 truncate pl-3.5">
+                          <span
+                            className={
+                              isProj
+                                ? 'text-indigo-700 dark:text-indigo-400 font-medium'
+                                : 'text-teal-700 dark:text-teal-400 font-medium'
+                            }
+                          >
+                            {isProj ? 'Project' : 'Learning'}
+                          </span>
+                          {' · '}
+                          {session.forDate && session.forDate !== session.date
+                            ? session.date === selectedDate
+                              ? `Applied to ${formatMonthDay(session.forDate)}`
+                              : `Studied on ${formatMonthDay(session.date)}`
+                            : session.category}
+                          {session.note ? ` · ${session.note}` : ''}
+                        </div>
+                      </div>
+                      <span
+                        className={`font-mono tabular-nums font-medium shrink-0 ${
+                          isProj
+                            ? 'text-indigo-700 dark:text-indigo-400'
+                            : 'text-teal-700 dark:text-teal-400'
+                        }`}
+                      >
+                        {formatSecondsHuman(session.durationSeconds)}
+                      </span>
                     </div>
-                  ) : (
-                    <div className="px-5 py-4 text-xs text-slate-500 dark:text-slate-400">
-                      No study sessions logged on this date yet.
-                    </div>
-                  )}
-                </div>
-              )}
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="px-6 py-10 text-center space-y-1">
+                <p className="text-sm font-medium text-slate-600 dark:text-slate-300">
+                  {selectedDaySessions.length === 0
+                    ? `No sessions logged on ${formatReadableDate(selectedDate)}`
+                    : `No ${logFilter} sessions on this date`}
+                </p>
+                <p className="text-xs text-slate-400 dark:text-slate-500 max-w-sm mx-auto">
+                  Start a focus timer or click + Log on any task or project to record time here.
+                </p>
+              </div>
+            )}
           </div>
         </section>
       </div>

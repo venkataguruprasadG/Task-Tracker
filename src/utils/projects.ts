@@ -30,6 +30,20 @@ export function getProjectTaskId(projectId: string): string {
   return `project-task-${projectId}`;
 }
 
+export function isProjectTaskId(taskId: string): boolean {
+  return taskId.startsWith('project-task-');
+}
+
+export function isProjectSession(
+  session: { taskId: string; projectChecklistItemId?: string },
+  projectTaskIdSet?: Set<string>
+): boolean {
+  if (session.projectChecklistItemId) return true;
+  if (isProjectTaskId(session.taskId)) return true;
+  if (projectTaskIdSet && projectTaskIdSet.has(session.taskId)) return true;
+  return false;
+}
+
 export function pickNextProjectColor(
   existingProjects: ProjectItem[],
   excludeProjectId?: string
