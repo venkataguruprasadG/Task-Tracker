@@ -45,6 +45,49 @@ export const ALL_TIMETABLE_DAYS: { dayOfWeek: number; name: string; short: strin
   { dayOfWeek: 6, name: 'Saturday', short: 'Sat' },
 ];
 
+export const DAY_NAMES_FULL = [
+  'Sunday',
+  'Monday',
+  'Tuesday',
+  'Wednesday',
+  'Thursday',
+  'Friday',
+  'Saturday',
+];
+
+export const DAY_NAMES_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+/**
+ * Finds the next calendar date (including `fromDateKey`) matching `targetWeekday` (0=Sun..6=Sat).
+ */
+export function getNextWeekdayDateKey(
+  targetWeekday: number,
+  fromDateKey: string = getDateKey()
+): string {
+  const current = getWeekdayOfDateKey(fromDateKey);
+  const delta = (targetWeekday - current + 7) % 7;
+  return addDaysToDateKey(fromDateKey, delta);
+}
+
+/**
+ * Returns the maximum end slot allowed within the same unbroken block (before interval/lunch/day end).
+ */
+export function getSlotBlockEndCap(startSlot: number): number {
+  if (startSlot <= 3) return 3;
+  if (startSlot <= 6) return 6;
+  return 10;
+}
+
+/**
+ * Clamps a desired span (number of contiguous periods) starting at `startSlot` so it stays
+ * inside valid college periods without crossing breaks.
+ */
+export function clampEndSlotForSpan(startSlot: number, desiredSpan: number): number {
+  const cap = getSlotBlockEndCap(startSlot);
+  const rawEnd = startSlot + Math.max(1, desiredSpan) - 1;
+  return Math.min(cap, Math.max(startSlot, rawEnd));
+}
+
 export const SUBJECT_COLOR_SWATCHES: { name: string; hex: string }[] = [
   { name: 'Orange', hex: '#EA580C' },
   { name: 'Cyan', hex: '#0891B2' },
@@ -651,6 +694,202 @@ export function getEffectiveSlotsForDate(
   }
 
   return { slots: resolved, activeOverrides };
+}
+
+/**
+ * Builds a TimetableOverride that makes `startDate`..`endDate` follow another weekday's
+ * permanent timetable (e.g., Saturday follows Tuesday's timetable), or clears classes when
+ * `sourceDayOfWeek === -1` (Holiday / No Classes).
+ */
+export function createFollowDayOverride(params: {
+  startDate: string;
+  endDate?: string;
+  sourceDayOfWeek: number; // 1..6 or -1 for Holiday / No classes
+  config: TimetableConfig;
+  customTitle?: string;
+}): TimetableOverride {
+  const startDate = params.startDate;
+  const endDate =
+    params.endDate && params.endDate >= startDate ? params.endDate : startDate;
+  const overrideId = generateId();
+
+  // Collect all unique weekdays covered by [startDate..endDate] (capped at 7 consecutive days)
+  const affectedWeekdaysSet = new Set<number>();
+  for (let offset = 0; offset < 7; offset += 1) {
+    const d = addDaysToDateKey(startDate, offset);
+    if (d > endDate) break;
+    affectedWeekdaysSet.add(getWeekdayOfDateKey(d));
+  }
+  const affectedWeekdays = Array.from(affectedWeekdaysSet).sort((a, b) => a - b);
+
+  const sourceSlots =
+    params.sourceDayOfWeek >= 0
+      ? getDayTimetableSlots(params.sourceDayOfWeek, params.config.slots)
+      : [];
+
+  const clonedSlots: TimetableSlot[] = [];
+  for (const targetWd of affectedWeekdays) {
+    for (const src of sourceSlots) {
+      clonedSlots.push({
+        ...src,
+        id: `ov-day-${overrideId}-d${targetWd}-${src.id}`,
+        dayOfWeek: targetWd,
+      });
+    }
+  }
+
+  const targetDayName =
+    affectedWeekdays.length === 1
+      ? DAY_NAMES_FULL[affectedWeekdays[0]] || 'Day'
+      : 'Selected dates';
+  const sourceDayName =
+    params.sourceDayOfWeek >= 0
+      ? DAY_NAMES_FULL[params.sourceDayOfWeek] || 'Weekday'
+      : 'No Classes';
+
+  const defaultTitle =
+    params.sourceDayOfWeek === -1
+      ? `${targetDayName} · No classes (Holiday)`
+      : `${targetDayName} follows ${sourceDayName}'s timetable`;
+
+  return {
+    id: overrideId,
+    title: params.customTitle?.trim() || defaultTitle,
+    startDate,
+    endDate,
+    mode: 'replace_days',
+    overrideKind: 'day_schedule',
+    sourceDayOfWeek: params.sourceDayOfWeek,
+    slots: clonedSlots,
+    affectedWeekdays,
+    createdAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Builds a TimetableOverride that moves a specific class slot to a new time slot on
+ * `startDate`..`endDate` (optionally changing its subject/room, and optionally swapping places
+ * with any class currently occupying the target slot).
+ */
+export function createMoveOrSwapSlotOverride(params: {
+  startDate: string;
+  endDate?: string;
+  sourceSlot: TimetableSlot;
+  targetStartSlot: number;
+  targetEndSlot: number;
+  targetSubjectCode?: string;
+  targetRoom?: string;
+  targetIsLab?: boolean;
+  swapWithOccupied?: boolean;
+  config: TimetableConfig;
+  customTitle?: string;
+}): TimetableOverride {
+  const startDate = params.startDate;
+  const endDate =
+    params.endDate && params.endDate >= startDate ? params.endDate : startDate;
+  const overrideId = generateId();
+  const targetDayOfWeek = getWeekdayOfDateKey(startDate);
+  const cap = getSlotBlockEndCap(params.targetStartSlot);
+  const clampedTargetEnd = Math.min(cap, Math.max(params.targetStartSlot, params.targetEndSlot));
+
+  const nextSubjectCode = params.targetSubjectCode || params.sourceSlot.subjectCode;
+  const nextRoom =
+    params.targetRoom !== undefined ? params.targetRoom.trim() || undefined : params.sourceSlot.room;
+  const nextIsLab =
+    params.targetIsLab !== undefined ? params.targetIsLab : Boolean(params.sourceSlot.isLab);
+
+  const isSameTimeRange =
+    params.targetStartSlot === params.sourceSlot.startSlot &&
+    clampedTargetEnd === params.sourceSlot.endSlot;
+
+  const { slots: effectiveSlotsOnDate } = getEffectiveSlotsForDate(startDate, params.config);
+  const occupyingSlots = isSameTimeRange
+    ? []
+    : effectiveSlotsOnDate.filter(
+        (sl) =>
+          sl.id !== params.sourceSlot.id &&
+          slotsOverlap(sl, { startSlot: params.targetStartSlot, endSlot: clampedTargetEnd })
+      );
+
+  const movedSlot: TimetableSlot = {
+    id: `ov-mv-${overrideId}-main`,
+    dayOfWeek: targetDayOfWeek,
+    startSlot: params.targetStartSlot,
+    endSlot: clampedTargetEnd,
+    subjectCode: nextSubjectCode,
+    label: nextSubjectCode === params.sourceSlot.subjectCode ? params.sourceSlot.label : undefined,
+    room: nextRoom,
+    isLab: nextIsLab,
+  };
+
+  const overrideSlots: TimetableSlot[] = [movedSlot];
+  const cancelledIds: string[] = [params.sourceSlot.id];
+
+  let didSwap = false;
+  if (params.swapWithOccupied && occupyingSlots.length === 1) {
+    const other = occupyingSlots[0];
+    const otherSpan = Math.max(1, other.endSlot - other.startSlot + 1);
+    const swappedEnd = clampEndSlotForSpan(params.sourceSlot.startSlot, otherSpan);
+
+    // Ensure the swapped-back slot does not collide with movedSlot itself
+    if (
+      !slotsOverlap(
+        { startSlot: params.sourceSlot.startSlot, endSlot: swappedEnd },
+        { startSlot: movedSlot.startSlot, endSlot: movedSlot.endSlot }
+      )
+    ) {
+      cancelledIds.push(other.id);
+      overrideSlots.push({
+        ...other,
+        id: `ov-mv-${overrideId}-swap`,
+        dayOfWeek: targetDayOfWeek,
+        startSlot: params.sourceSlot.startSlot,
+        endSlot: swappedEnd,
+      });
+      didSwap = true;
+    }
+  }
+
+  const subjectByCode = new Map(params.config.subjects.map((s) => [s.code, s]));
+  const movedName =
+    subjectByCode.get(nextSubjectCode)?.shortName ||
+    movedSlot.label ||
+    nextSubjectCode;
+
+  let defaultTitle = '';
+  if (didSwap && occupyingSlots.length === 1) {
+    const otherName =
+      subjectByCode.get(occupyingSlots[0].subjectCode)?.shortName ||
+      occupyingSlots[0].label ||
+      occupyingSlots[0].subjectCode;
+    defaultTitle = `Swapped ${movedName} & ${otherName} (${formatSlotTimeRange(
+      params.sourceSlot.startSlot,
+      params.sourceSlot.endSlot
+    )} ↔ ${formatSlotTimeRange(movedSlot.startSlot, movedSlot.endSlot)})`;
+  } else if (isSameTimeRange) {
+    defaultTitle = `${movedName} swap (${formatSlotTimeRange(
+      movedSlot.startSlot,
+      movedSlot.endSlot
+    )})`;
+  } else {
+    defaultTitle = `Moved ${movedName} (${formatSlotTimeRange(
+      params.sourceSlot.startSlot,
+      params.sourceSlot.endSlot
+    )} → ${formatSlotTimeRange(movedSlot.startSlot, movedSlot.endSlot)})`;
+  }
+
+  return {
+    id: overrideId,
+    title: params.customTitle?.trim() || defaultTitle,
+    startDate,
+    endDate,
+    mode: 'patch_slots',
+    overrideKind: didSwap ? 'swap_slots' : isSameTimeRange ? 'patch_slots' : 'move_slot',
+    slots: overrideSlots,
+    cancelledBaseSlotIds: cancelledIds,
+    affectedWeekdays: [targetDayOfWeek],
+    createdAt: new Date().toISOString(),
+  };
 }
 
 export function getEffectiveSlotsForSubjectOnDay(

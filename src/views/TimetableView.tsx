@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  Calculator,
   CalendarClock,
   CalendarDays,
   CalendarOff,
@@ -33,6 +34,7 @@ import {
   calculateSubjectAttendance,
   calculateSubjectTopicProgress,
   countAffectedClassesInRange,
+  DAY_NAMES_FULL,
   formatSlotTimeRange,
   getDefaultPlannedTopics,
   getDefaultSemesterStartDate,
@@ -109,6 +111,9 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
 
   const [colorPickerSubjectCode, setColorPickerSubjectCode] = useState<string | null>(null);
   const [expandedTopicsSubjectCode, setExpandedTopicsSubjectCode] = useState<string | null>(null);
+  const [simulatingSubjectCode, setSimulatingSubjectCode] = useState<string | null>(null);
+  const [simMissCount, setSimMissCount] = useState<number>(1);
+  const [simAttendCount, setSimAttendCount] = useState<number>(0);
   const [newTopicDraft, setNewTopicDraft] = useState('');
   const [confirmReset, setConfirmReset] = useState(false);
 
@@ -248,8 +253,15 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
   const visibleGridDays = useMemo(() => {
     const hasSaturday =
       timetable.slots.some((s) => s.dayOfWeek === 6) ||
-      Boolean(previewOverride?.slots.some((s) => s.dayOfWeek === 6));
-    return hasSaturday ? ALL_TIMETABLE_DAYS : TIMETABLE_DAYS;
+      Boolean(previewOverride?.slots.some((s) => s.dayOfWeek === 6)) ||
+      Boolean(previewOverride?.affectedWeekdays?.includes(6));
+    const hasSunday =
+      Boolean(previewOverride?.slots.some((s) => s.dayOfWeek === 0)) ||
+      Boolean(previewOverride?.affectedWeekdays?.includes(0));
+    const base = hasSaturday ? ALL_TIMETABLE_DAYS : TIMETABLE_DAYS;
+    return hasSunday
+      ? [...base, { dayOfWeek: 0, name: 'Sunday', short: 'Sun' }]
+      : base;
   }, [timetable.slots, previewOverride]);
 
   const handleSaveTemporaryOverride = (override: TimetableOverride) => {
@@ -502,9 +514,10 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
             type="button"
             onClick={() => setTempModalOpen(true)}
             className="inline-flex items-center gap-1.5 px-3 py-2 bg-white dark:bg-[#141923] hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            title="Follow another weekday's timetable (e.g. working Saturday) or move/swap a slot"
           >
             <CalendarClock className="w-3.5 h-3.5" />
-            <span>Temp Change</span>
+            <span>Day / Slot Change</span>
           </button>
 
           <button
@@ -600,19 +613,35 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
           <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
             75% Safety Guard
           </div>
-          <div className="text-2xl font-semibold font-mono tabular-nums text-slate-900 dark:text-slate-100">
+          <div
+            className={`text-2xl font-semibold font-mono tabular-nums ${
+              overallAttendance.conducted === 0
+                ? 'text-slate-900 dark:text-slate-100'
+                : overallAttendance.isSafe
+                ? overallAttendance.safeToMiss > 0
+                  ? 'text-teal-700 dark:text-teal-400'
+                  : 'text-slate-900 dark:text-slate-100'
+                : 'text-amber-700 dark:text-amber-400'
+            }`}
+          >
             {overallAttendance.conducted === 0
               ? 'Ready'
-              : subjectsBelow75Count === 0
-              ? 'All Safe'
-              : `${subjectsBelow75Count} Below`}
+              : overallAttendance.isSafe
+              ? overallAttendance.safeToMiss > 0
+                ? `Skip ${overallAttendance.safeToMiss}`
+                : '0 skips'
+              : `Need ${overallAttendance.neededFor75}`}
           </div>
           <div className="text-xs text-slate-500 dark:text-slate-400">
             {overallAttendance.conducted === 0
               ? 'Mark classes Attended on Today to start'
               : subjectsBelow75Count === 0
-              ? 'Every recorded subject is ≥ 75%'
-              : `${subjectsBelow75Count} ${subjectsBelow75Count === 1 ? 'subject needs' : 'subjects need'} catch-up`}
+              ? overallAttendance.isSafe
+                ? overallAttendance.safeToMiss > 0
+                  ? `Safe to miss ${overallAttendance.safeToMiss} overall · All subjects ≥ 75%`
+                  : 'Right on 75% edge · All subjects ≥ 75%'
+                : 'All subjects ≥ 75%'
+              : `${subjectsBelow75Count} ${subjectsBelow75Count === 1 ? 'subject' : 'subjects'} below 75%`}
           </div>
         </div>
 
@@ -843,7 +872,19 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
                         ·
                       </span>
                       <span className="font-sans">
-                        {ov.mode === 'replace_days'
+                        {ov.overrideKind === 'day_schedule'
+                          ? ov.sourceDayOfWeek === -1
+                            ? 'Holiday · No classes'
+                            : `Follows ${
+                                DAY_NAMES_FULL[ov.sourceDayOfWeek ?? 1] || 'weekday'
+                              }'s timetable · ${ov.slots.length} ${
+                                ov.slots.length === 1 ? 'class' : 'classes'
+                              }`
+                          : ov.overrideKind === 'swap_slots'
+                          ? 'Swapped 2 time slots'
+                          : ov.overrideKind === 'move_slot'
+                          ? 'Moved class to another time slot'
+                          : ov.mode === 'replace_days'
                           ? `Replaces ${ov.slots.length} ${ov.slots.length === 1 ? 'slot' : 'slots'}`
                           : `${ov.slots.length} ${ov.slots.length === 1 ? 'slot swap' : 'slot swaps'}${
                               cancelledCount > 0 ? `, ${cancelledCount} cancelled` : ''
@@ -1152,6 +1193,7 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
                 : 'No slots assigned';
             const isPickingColor = colorPickerSubjectCode === subj.code;
             const isTopicsExpanded = expandedTopicsSubjectCode === subj.code;
+            const isSimulating = simulatingSubjectCode === subj.code;
             const stats = subjectAttendanceMap.get(subj.code);
             const pctValue = stats?.percentage ?? 0;
             const subjTask = subjectTaskMap.get(subj.code);
@@ -1248,11 +1290,19 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
                               >
                                 {stats.percentage}% ({stats.attended}/{stats.conducted})
                               </span>
-                              <span className="text-xs text-slate-500 dark:text-slate-400">
+                              <span
+                                className={`text-xs font-medium ${
+                                  stats.isSafe
+                                    ? stats.safeToMiss > 0
+                                      ? 'text-teal-700 dark:text-teal-400'
+                                      : 'text-slate-600 dark:text-slate-300'
+                                    : 'text-amber-700 dark:text-amber-400'
+                                }`}
+                              >
                                 {stats.isSafe
                                   ? stats.safeToMiss > 0
-                                    ? `Safe to miss ${stats.safeToMiss} ${stats.safeToMiss === 1 ? 'class' : 'classes'}`
-                                    : 'Right on 75% safe threshold'
+                                    ? `Can skip ${stats.safeToMiss} more ${stats.safeToMiss === 1 ? 'class' : 'classes'}`
+                                    : '0 skips left (75% edge)'
                                   : `Attend next ${stats.neededFor75} ${stats.neededFor75 === 1 ? 'class' : 'classes'} for 75%`}
                               </span>
                               {stats.cancelled > 0 && (
@@ -1321,6 +1371,28 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
                               title="Log a cancelled class (excluded from attendance & creates Revise previous topics task)"
                             >
                               + Cancelled
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isSimulating) {
+                                  setSimulatingSubjectCode(null);
+                                } else {
+                                  setSimulatingSubjectCode(subj.code);
+                                  setSimMissCount(1);
+                                  setSimAttendCount(0);
+                                }
+                              }}
+                              aria-expanded={isSimulating}
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                                isSimulating
+                                  ? 'bg-teal-700 dark:bg-teal-600 text-white'
+                                  : 'bg-slate-100 hover:bg-teal-50 dark:bg-slate-800 dark:hover:bg-teal-500/15 text-slate-600 hover:text-teal-800 dark:text-slate-300 dark:hover:text-teal-300'
+                              }`}
+                              title="Simulate missing or attending future classes without changing saved attendance"
+                            >
+                              <Calculator className="w-3 h-3" />
+                              <span>What-If</span>
                             </button>
                             {stats.conducted + stats.cancelled > 0 && (
                               <button
@@ -1464,6 +1536,164 @@ export const TimetableView: React.FC<TimetableViewProps> = ({
                     </button>
                   </div>
                 </div>
+
+                {/* Inline What-If Attendance Simulator (Preview Only) */}
+                {isSimulating && stats && (() => {
+                  const projAttended = stats.attended + simAttendCount;
+                  const projConducted = stats.conducted + simMissCount + simAttendCount;
+                  const projPct =
+                    projConducted > 0 ? Math.round((projAttended / projConducted) * 100) : null;
+                  const projIsSafe =
+                    projConducted === 0 ? true : projAttended * 4 >= projConducted * 3;
+                  const projSafeToMiss = projIsSafe
+                    ? Math.max(0, Math.floor((4 * projAttended - 3 * projConducted) / 3))
+                    : 0;
+                  const projNeededFor75 = projIsSafe
+                    ? 0
+                    : Math.max(1, 3 * projConducted - 4 * projAttended);
+
+                  return (
+                    <div className="pl-8 pt-3 border-t border-slate-100 dark:border-slate-800/80">
+                      <div className="bg-slate-50/90 dark:bg-[#0D1117] border border-slate-200/80 dark:border-slate-800 rounded-xl px-4 py-3 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 text-xs">
+                            <Calculator className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
+                            <span className="font-semibold text-slate-800 dark:text-slate-200">
+                              What-If Planner
+                            </span>
+                            <span className="text-slate-400 dark:text-slate-500">
+                              Preview only · does not modify records
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2 text-xs">
+                            {(simMissCount !== 0 || simAttendCount !== 0) && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSimMissCount(0);
+                                  setSimAttendCount(0);
+                                }}
+                                className="text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer"
+                              >
+                                Reset
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setSimulatingSubjectCode(null)}
+                              className="p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                              aria-label="Close What-If planner"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                          <div className="flex flex-wrap items-center gap-4">
+                            <div className="flex items-center gap-2 text-xs">
+                              <span className="text-slate-600 dark:text-slate-300 font-medium">
+                                If I miss
+                              </span>
+                              <div className="inline-flex items-center border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-[#141923] overflow-hidden">
+                                <button
+                                  type="button"
+                                  onClick={() => setSimMissCount((c) => Math.max(0, c - 1))}
+                                  disabled={simMissCount === 0}
+                                  className="px-2 py-1 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 disabled:opacity-40 cursor-pointer"
+                                  aria-label="Decrease simulated missed classes"
+                                >
+                                  <Minus className="w-3 h-3" />
+                                </button>
+                                <span className="px-2.5 py-1 text-xs font-mono tabular-nums font-semibold text-amber-700 dark:text-amber-400 min-w-[28px] text-center">
+                                  {simMissCount}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setSimMissCount((c) => Math.min(30, c + 1))}
+                                  className="px-2 py-1 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 cursor-pointer"
+                                  aria-label="Increase simulated missed classes"
+                                >
+                                  <Plus className="w-3 h-3" />
+                                </button>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-2 text-xs">
+                              <span className="text-slate-600 dark:text-slate-300 font-medium">
+                                If I attend
+                              </span>
+                              <div className="inline-flex items-center border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-[#141923] overflow-hidden">
+                                <button
+                                  type="button"
+                                  onClick={() => setSimAttendCount((c) => Math.max(0, c - 1))}
+                                  disabled={simAttendCount === 0}
+                                  className="px-2 py-1 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 disabled:opacity-40 cursor-pointer"
+                                  aria-label="Decrease simulated attended classes"
+                                >
+                                  <Minus className="w-3 h-3" />
+                                </button>
+                                <span className="px-2.5 py-1 text-xs font-mono tabular-nums font-semibold text-teal-700 dark:text-teal-400 min-w-[28px] text-center">
+                                  {simAttendCount}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setSimAttendCount((c) => Math.min(30, c + 1))}
+                                  className="px-2 py-1 text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 cursor-pointer"
+                                  aria-label="Increase simulated attended classes"
+                                >
+                                  <Plus className="w-3 h-3" />
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <span className="text-slate-500 dark:text-slate-400">Projected:</span>
+                            <span
+                              className={`font-mono tabular-nums font-semibold ${
+                                projPct === null
+                                  ? 'text-slate-500 dark:text-slate-400'
+                                  : projIsSafe
+                                  ? 'text-teal-700 dark:text-teal-400'
+                                  : 'text-amber-700 dark:text-amber-400'
+                              }`}
+                            >
+                              {projPct !== null
+                                ? `${projPct}% (${projAttended}/${projConducted})`
+                                : '—'}
+                            </span>
+                            {projConducted > 0 && (
+                              <>
+                                <span
+                                  aria-hidden="true"
+                                  className="text-slate-300 dark:text-slate-600"
+                                >
+                                  ·
+                                </span>
+                                <span
+                                  className={`font-medium ${
+                                    projIsSafe
+                                      ? 'text-teal-700 dark:text-teal-400'
+                                      : 'text-amber-700 dark:text-amber-400'
+                                  }`}
+                                >
+                                  {projIsSafe
+                                    ? projSafeToMiss > 0
+                                      ? `Safe · can still skip ${projSafeToMiss} more`
+                                      : 'Safe · right on 75% (0 skips left)'
+                                    : `Below 75% · need ${projNeededFor75} straight ${
+                                        projNeededFor75 === 1 ? 'class' : 'classes'
+                                      } to recover`}
+                                </span>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Expandable Inline Topic Progress & Planned Syllabus Drawer */}
                 {isTopicsExpanded && (

@@ -89,12 +89,14 @@ export interface TimetableSlot {
 
 export interface TimetableOverride {
   id: string;
-  title: string; // e.g. "Faculty swap (Dec 1–Dec 3)" or "Exam week temp timetable"
+  title: string; // e.g. "Saturday follows Tuesday's timetable" or "Moved DBMS Slot 2 → Slot 8"
   startDate: string; // YYYY-MM-DD inclusive
   endDate: string; // YYYY-MM-DD inclusive
   mode: 'replace_days' | 'patch_slots';
+  overrideKind?: 'day_schedule' | 'move_slot' | 'swap_slots' | 'patch_slots' | 'replace_days';
+  sourceDayOfWeek?: number; // 1..6 when copying another weekday's timetable; -1 for Holiday / No classes
   slots: TimetableSlot[];
-  cancelledBaseSlotIds?: string[]; // Optional base slot IDs cancelled during this temporary range
+  cancelledBaseSlotIds?: string[]; // Optional base slot IDs cancelled/vacated during this temporary range
   affectedWeekdays?: number[]; // Weekdays replaced when mode === 'replace_days'
   createdAt: string;
 }
@@ -239,4 +241,20 @@ export interface ReminderSettings {
   dailyReminderTime: string; // HH:MM 24h format e.g. "20:00"
   lastDailyReminderDate?: string; // YYYY-MM-DD so daily reminder fires once per day
 }
+
+export type DeadlineType = 'exam' | 'assignment' | 'lab' | 'quiz' | 'other';
+
+export interface DeadlineItem {
+  id: string;
+  title: string;
+  type: DeadlineType;
+  dueDate: string; // YYYY-MM-DD
+  subjectCode?: string; // Optional link to TimetableSubject.code
+  projectId?: string; // Optional link to ProjectItem.id
+  notes?: string; // Optional syllabus, room, or submission details
+  completed: boolean;
+  completedDate?: string; // YYYY-MM-DD
+  createdAt: string;
+}
+
 

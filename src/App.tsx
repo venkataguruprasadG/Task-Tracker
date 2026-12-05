@@ -6,6 +6,8 @@ import {
   AttendanceStatus,
   ClassCancellationRange,
   CustomRepeatMode,
+  DeadlineItem,
+  DeadlineType,
   LeetCodeDifficulty,
   LeetCodeProblem,
   ProjectChecklistItem,
@@ -55,6 +57,11 @@ import { playTargetCompleteChime, sendDesktopNotification } from './utils/sound'
 import { TopNav } from './components/TopNav';
 import { TaskModal } from './components/TaskModal';
 import { ProjectModal } from './components/ProjectModal';
+import { DeadlineModal } from './components/DeadlineModal';
+import {
+  ScheduleOverrideModalTab,
+  TemporaryOverrideModal,
+} from './components/TemporaryOverrideModal';
 import { ManualLogModal } from './components/ManualLogModal';
 import { LeetCodeLogModal } from './components/LeetCodeLogModal';
 import { ReminderSettingsModal } from './components/ReminderSettingsModal';
@@ -83,6 +90,7 @@ import {
   saveProjects,
   syncProjectTasks,
 } from './utils/projects';
+import { loadDeadlines, saveDeadlines } from './utils/deadlines';
 
 export default function App() {
   const [timetable, setTimetable] = useState<TimetableConfig>(() => loadTimetableConfig());
@@ -90,6 +98,7 @@ export default function App() {
     loadAttendanceRecords()
   );
   const [projects, setProjects] = useState<ProjectItem[]>(() => loadProjects());
+  const [deadlines, setDeadlines] = useState<DeadlineItem[]>(() => loadDeadlines());
   const [tasks, setTasks] = useState<StudyTask[]>(() => {
     const initialTimetable = loadTimetableConfig();
     const initialAttendance = loadAttendanceRecords();
@@ -137,6 +146,19 @@ export default function App() {
 
   const [projectModalOpen, setProjectModalOpen] = useState(false);
   const [editingProject, setEditingProject] = useState<ProjectItem | null>(null);
+
+  const [deadlineModalOpen, setDeadlineModalOpen] = useState(false);
+  const [editingDeadline, setEditingDeadline] = useState<DeadlineItem | null>(null);
+  const [deadlineDefaultDate, setDeadlineDefaultDate] = useState<string | undefined>(undefined);
+
+  const [scheduleModalOpen, setScheduleModalOpen] = useState(false);
+  const [scheduleModalDateKey, setScheduleModalDateKey] = useState<string | undefined>(undefined);
+  const [scheduleModalTab, setScheduleModalTab] = useState<ScheduleOverrideModalTab | undefined>(
+    undefined
+  );
+  const [scheduleModalSourceSlotId, setScheduleModalSourceSlotId] = useState<string | undefined>(
+    undefined
+  );
 
   const [manualLogOpen, setManualLogOpen] = useState(false);
   const [manualLogTaskId, setManualLogTaskId] = useState('');
@@ -217,6 +239,10 @@ export default function App() {
   useEffect(() => {
     saveProjects(projects);
   }, [projects]);
+
+  useEffect(() => {
+    saveDeadlines(deadlines);
+  }, [deadlines]);
 
   // Keep selectedTaskId valid
   useEffect(() => {
@@ -1207,81 +1233,108 @@ export default function App() {
     }
   };
 
-  const handleQuickSwapSlotForDate = (
-    dateKey: string,
-    originalSlot: TimetableSlot,
-    newSubjectCode: string,
-    endDate: string
-  ) => {
+  const handleOpenScheduleChange = (options?: {
+    dateKey?: string;
+    tab?: ScheduleOverrideModalTab;
+    sourceSlotId?: string;
+  }) => {
+    setScheduleModalDateKey(options?.dateKey);
+    setScheduleModalTab(options?.tab);
+    setScheduleModalSourceSlotId(options?.sourceSlotId);
+    setScheduleModalOpen(true);
+  };
+
+  const handleSaveTimetableOverride = (override: TimetableOverride) => {
     const todayKey = getDateKey();
-    const validEnd = endDate >= dateKey ? endDate : dateKey;
-    const replacementSubject = timetable.subjects.find((s) => s.code === newSubjectCode);
-    if (!replacementSubject) return;
-
-    const newSlotId = `ov-${generateId()}`;
-    const override: TimetableOverride = {
-      id: generateId(),
-      title:
-        validEnd === dateKey
-          ? `${replacementSubject.shortName} swap (${formatReadableDate(dateKey)})`
-          : `${replacementSubject.shortName} swap (${formatReadableDate(dateKey)} – ${formatReadableDate(validEnd)})`,
-      startDate: dateKey,
-      endDate: validEnd,
-      mode: 'patch_slots',
-      slots: [
-        {
-          id: newSlotId,
-          dayOfWeek: originalSlot.dayOfWeek,
-          startSlot: originalSlot.startSlot,
-          endSlot: originalSlot.endSlot,
-          subjectCode: newSubjectCode,
-          room: originalSlot.room,
-          isLab: originalSlot.isLab,
-        },
-      ],
-      affectedWeekdays: [originalSlot.dayOfWeek],
-      createdAt: new Date().toISOString(),
-    };
-
     const nextConfig: TimetableConfig = {
       ...timetable,
       overrides: [...(timetable.overrides || []), override],
     };
 
-    // If this slot was already marked Attended/Missed/Cancelled on dateKey, migrate it cleanly to the new subject
-    let attendanceChanged = false;
-    const nextRecords = attendanceRecords.map((rec) => {
-      if (rec.date === dateKey && rec.slotId === originalSlot.id) {
-        attendanceChanged = true;
-        return {
-          ...rec,
-          id: `${dateKey}__${newSlotId}`,
-          slotId: newSlotId,
-          subjectCode: newSubjectCode,
-          updatedAt: new Date().toISOString(),
-        };
-      }
-      return rec;
-    });
+    // Migrate already-marked attendance on startDate cleanly when a slot is moved or swapped
+    let nextRecords = attendanceRecords;
+    let migrated = false;
+    if (
+      (override.overrideKind === 'move_slot' ||
+        override.overrideKind === 'swap_slots' ||
+        override.overrideKind === 'patch_slots') &&
+      Array.isArray(override.cancelledBaseSlotIds) &&
+      override.cancelledBaseSlotIds.length > 0 &&
+      override.slots.length > 0
+    ) {
+      const slotMigrationMap = new Map<string, TimetableSlot>();
+      override.cancelledBaseSlotIds.forEach((oldId, idx) => {
+        const replacement = override.slots[idx];
+        if (replacement) {
+          slotMigrationMap.set(oldId, replacement);
+        }
+      });
 
-    const effective = getEffectiveAttendanceRecords(
-      attendanceChanged ? nextRecords : attendanceRecords,
+      if (slotMigrationMap.size > 0) {
+        nextRecords = attendanceRecords.map((rec) => {
+          if (rec.date === override.startDate && slotMigrationMap.has(rec.slotId)) {
+            const targetSlot = slotMigrationMap.get(rec.slotId)!;
+            if (targetSlot.subjectCode === 'MENTORING') return rec;
+            migrated = true;
+            return {
+              ...rec,
+              id: `${rec.date}__${targetSlot.id}`,
+              slotId: targetSlot.id,
+              subjectCode: targetSlot.subjectCode,
+              updatedAt: new Date().toISOString(),
+            };
+          }
+          return rec;
+        });
+      }
+    }
+
+    const reconciled = reconcileTodayAttendanceAfterTimetableChange(
+      nextRecords,
+      timetable,
       nextConfig,
       todayKey
     );
+    const effective = getEffectiveAttendanceRecords(reconciled, nextConfig, todayKey);
 
     setTimetable(nextConfig);
-    if (attendanceChanged) {
-      setAttendanceRecords(nextRecords);
+    if (migrated || reconciled !== attendanceRecords) {
+      setAttendanceRecords(reconciled);
     }
     setTasks((prev) => syncTimetableTasks(prev, nextConfig, effective, todayKey));
 
     showToast(
-      `Swapped to ${replacementSubject.shortName}`,
-      validEnd === dateKey
-        ? `Active for ${formatReadableDate(dateKey)} only — auto-task & attendance updated.`
-        : `Active ${formatReadableDate(dateKey)} – ${formatReadableDate(validEnd)}, then reverts automatically.`
+      override.title,
+      override.endDate === override.startDate
+        ? `Applied for ${formatReadableDate(override.startDate)} — schedule & attendance updated.`
+        : `Active ${formatReadableDate(override.startDate)} – ${formatReadableDate(override.endDate)}, then reverts automatically.`
     );
+  };
+
+  const handleDeleteTimetableOverride = (overrideId: string) => {
+    const target = (timetable.overrides || []).find((ov) => ov.id === overrideId);
+    const todayKey = getDateKey();
+    const nextConfig: TimetableConfig = {
+      ...timetable,
+      overrides: (timetable.overrides || []).filter((ov) => ov.id !== overrideId),
+    };
+    const reconciled = reconcileTodayAttendanceAfterTimetableChange(
+      attendanceRecords,
+      timetable,
+      nextConfig,
+      todayKey
+    );
+    const effective = getEffectiveAttendanceRecords(reconciled, nextConfig, todayKey);
+
+    setTimetable(nextConfig);
+    if (reconciled !== attendanceRecords) {
+      setAttendanceRecords(reconciled);
+    }
+    setTasks((prev) => syncTimetableTasks(prev, nextConfig, effective, todayKey));
+
+    if (target) {
+      showToast('Reverted schedule change', `Removed "${target.title}".`);
+    }
   };
 
   const handleMarkClassAttendance = (
@@ -1730,9 +1783,93 @@ export default function App() {
     setSessions((prev) => prev.filter((s) => s.id !== sessionId));
   };
 
+  const handleOpenNewDeadline = (defaultDate?: string) => {
+    setEditingDeadline(null);
+    setDeadlineDefaultDate(defaultDate);
+    setDeadlineModalOpen(true);
+  };
+
+  const handleOpenEditDeadline = (item: DeadlineItem) => {
+    setEditingDeadline(item);
+    setDeadlineDefaultDate(item.dueDate);
+    setDeadlineModalOpen(true);
+  };
+
+  const handleSaveDeadline = (data: {
+    title: string;
+    type: DeadlineType;
+    dueDate: string;
+    subjectCode?: string;
+    projectId?: string;
+    notes?: string;
+  }) => {
+    if (editingDeadline) {
+      setDeadlines((prev) =>
+        prev.map((d) =>
+          d.id === editingDeadline.id
+            ? {
+                ...d,
+                title: data.title,
+                type: data.type,
+                dueDate: data.dueDate,
+                subjectCode: data.subjectCode,
+                projectId: data.projectId,
+                notes: data.notes,
+              }
+            : d
+        )
+      );
+      showToast('Deadline updated', `${data.title} · ${formatReadableDate(data.dueDate)}`);
+    } else {
+      const next: DeadlineItem = {
+        id: `dl-${generateId()}`,
+        title: data.title,
+        type: data.type,
+        dueDate: data.dueDate,
+        subjectCode: data.subjectCode,
+        projectId: data.projectId,
+        notes: data.notes,
+        completed: false,
+        createdAt: new Date().toISOString(),
+      };
+      setDeadlines((prev) => [...prev, next]);
+      showToast('Deadline added', `${data.title} · ${formatReadableDate(data.dueDate)}`);
+    }
+    setEditingDeadline(null);
+    setDeadlineDefaultDate(undefined);
+  };
+
+  const handleToggleDeadlineComplete = (deadlineId: string) => {
+    const todayKey = getDateKey();
+    setDeadlines((prev) =>
+      prev.map((d) =>
+        d.id === deadlineId
+          ? {
+              ...d,
+              completed: !d.completed,
+              completedDate: !d.completed ? todayKey : undefined,
+            }
+          : d
+      )
+    );
+  };
+
+  const handleDeleteDeadline = (deadlineId: string) => {
+    setDeadlines((prev) => prev.filter((d) => d.id !== deadlineId));
+  };
+
   const handleExportBackup = () => {
     const payload = JSON.stringify(
-      { version: 6, tasks, projects, sessions, leetcodeProblems, timetable, attendanceRecords },
+      {
+        version: 7,
+        tasks,
+        projects,
+        deadlines,
+        sessions,
+        leetcodeProblems,
+        timetable,
+        attendanceRecords,
+      },
       null,
       2
     );
@@ -1770,6 +1907,9 @@ export default function App() {
         setTimetable(importedTimetable);
         setAttendanceRecords(importedAttendance);
         setProjects(importedProjects);
+        if (Array.isArray(parsed.deadlines)) {
+          setDeadlines(parsed.deadlines);
+        }
         setTasks(
           syncProjectTasks(
             syncTimetableTasks(parsed.tasks, importedTimetable, effective, todayKey),
@@ -1879,6 +2019,7 @@ export default function App() {
           <TodayView
             tasks={tasks}
             projects={projects}
+            deadlines={deadlines}
             sessions={sessions}
             leetcodeProblems={leetcodeProblems}
             timetable={timetable}
@@ -1905,7 +2046,9 @@ export default function App() {
             onSkipMissedDates={handleSkipMissedDates}
             onMarkClassAttendance={handleMarkClassAttendance}
             onMarkAllDayStatus={handleMarkAllDayStatus}
-            onQuickSwapSlotForDate={handleQuickSwapSlotForDate}
+            onSaveTimetableOverride={handleSaveTimetableOverride}
+            onDeleteTimetableOverride={handleDeleteTimetableOverride}
+            onOpenScheduleChange={handleOpenScheduleChange}
             onSaveCancellationRange={handleSaveCancellationRange}
             onDeleteCancellationRange={handleDeleteCancellationRange}
             onUpdateClassTopic={handleUpdateClassTopic}
@@ -1936,6 +2079,10 @@ export default function App() {
             onOpenManualLogProject={handleOpenManualLogProject}
             onAddChecklistItem={handleAddChecklistItem}
             onToggleChecklistItem={handleToggleChecklistItem}
+            onOpenNewDeadline={handleOpenNewDeadline}
+            onOpenEditDeadline={handleOpenEditDeadline}
+            onToggleDeadlineComplete={handleToggleDeadlineComplete}
+            onDeleteDeadline={handleDeleteDeadline}
             onEnterMiniMode={handleEnterMiniMode}
             isElectron={isElectron}
           />
@@ -1945,6 +2092,7 @@ export default function App() {
           <CalendarView
             tasks={tasks}
             projects={projects}
+            deadlines={deadlines}
             sessions={sessions}
             leetcodeProblems={leetcodeProblems}
             timetable={timetable}
@@ -1966,6 +2114,12 @@ export default function App() {
             onUpdateClassTopic={handleUpdateClassTopic}
             onUpdateSemesterStartDate={handleUpdateSemesterStartDate}
             onOpenTimetable={() => setActiveTab('timetable')}
+            onOpenScheduleChange={handleOpenScheduleChange}
+            onDeleteTimetableOverride={handleDeleteTimetableOverride}
+            onOpenNewDeadline={handleOpenNewDeadline}
+            onOpenEditDeadline={handleOpenEditDeadline}
+            onToggleDeadlineComplete={handleToggleDeadlineComplete}
+            onDeleteDeadline={handleDeleteDeadline}
           />
         )}
 
@@ -2121,6 +2275,35 @@ export default function App() {
           setEditingProject(null);
         }}
         onSave={handleSaveProject}
+      />
+
+      <DeadlineModal
+        isOpen={deadlineModalOpen}
+        editingDeadline={editingDeadline}
+        defaultDueDate={deadlineDefaultDate}
+        subjects={timetable.subjects}
+        projects={projects}
+        onClose={() => {
+          setDeadlineModalOpen(false);
+          setEditingDeadline(null);
+          setDeadlineDefaultDate(undefined);
+        }}
+        onSave={handleSaveDeadline}
+      />
+
+      <TemporaryOverrideModal
+        open={scheduleModalOpen}
+        timetable={timetable}
+        initialDateKey={scheduleModalDateKey}
+        initialTab={scheduleModalTab}
+        initialSourceSlotId={scheduleModalSourceSlotId}
+        onClose={() => {
+          setScheduleModalOpen(false);
+          setScheduleModalDateKey(undefined);
+          setScheduleModalTab(undefined);
+          setScheduleModalSourceSlotId(undefined);
+        }}
+        onSaveOverride={handleSaveTimetableOverride}
       />
 
       <ManualLogModal

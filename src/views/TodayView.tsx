@@ -3,6 +3,7 @@ import {
   AlertCircle,
   ArrowLeftRight,
   BookOpen,
+  CalendarClock,
   CalendarDays,
   CalendarOff,
   Check,
@@ -11,6 +12,7 @@ import {
   Clock,
   Coffee,
   Edit2,
+  Flag,
   Flame,
   FolderKanban,
   Pause,
@@ -25,6 +27,7 @@ import {
   AttendanceRecord,
   AttendanceStatus,
   ClassCancellationRange,
+  DeadlineItem,
   LeetCodeProblem,
   ProjectChecklistItem,
   ProjectItem,
@@ -32,6 +35,7 @@ import {
   StudyTask,
   TimerMode,
   TimetableConfig,
+  TimetableOverride,
   TimetableSlot,
 } from '../types/study';
 import {
@@ -62,10 +66,13 @@ import {
   DailyProgressWidget,
 } from '../components/DailyProgressWidget';
 import { CancellationRangeModal } from '../components/CancellationRangeModal';
+import { ScheduleOverrideModalTab } from '../components/TemporaryOverrideModal';
 import {
   calculateOverallAttendance,
   calculateSemesterScheduledStats,
   calculateSubjectAttendance,
+  clampEndSlotForSpan,
+  createMoveOrSwapSlotOverride,
   formatClassSlotsSummary,
   formatSlotTimeRange,
   getActiveCancellationRangesForDate,
@@ -74,6 +81,8 @@ import {
   getEffectiveSlotsForDate,
   getEffectiveSlotsForSubjectOnDay,
   getMatchingCancellationRange,
+  getSlotBlockEndCap,
+  TIMETABLE_PERIODS,
 } from '../utils/timetable';
 import {
   formatProjectScheduleLabel,
@@ -83,10 +92,12 @@ import {
   isProjectSession,
   isProjectTaskId,
 } from '../utils/projects';
+import { DEADLINE_TYPE_META, getDeadlineCountdown } from '../utils/deadlines';
 
 interface TodayViewProps {
   tasks: StudyTask[];
   projects: ProjectItem[];
+  deadlines: DeadlineItem[];
   sessions: StudySession[];
   leetcodeProblems: LeetCodeProblem[];
   timetable: TimetableConfig;
@@ -127,12 +138,13 @@ interface TodayViewProps {
     slotsToMark: { slotId: string; subjectCode: string }[],
     status: AttendanceStatus
   ) => void;
-  onQuickSwapSlotForDate: (
-    dateKey: string,
-    originalSlot: TimetableSlot,
-    newSubjectCode: string,
-    endDate: string
-  ) => void;
+  onSaveTimetableOverride: (override: TimetableOverride) => void;
+  onDeleteTimetableOverride: (overrideId: string) => void;
+  onOpenScheduleChange: (options?: {
+    dateKey?: string;
+    tab?: ScheduleOverrideModalTab;
+    sourceSlotId?: string;
+  }) => void;
   onSaveCancellationRange: (range: ClassCancellationRange) => void;
   onDeleteCancellationRange: (rangeId: string) => void;
   onUpdateClassTopic: (taskId: string, dateKey: string, topic: string) => void;
@@ -154,6 +166,10 @@ interface TodayViewProps {
     startFocusImmediately?: boolean
   ) => void;
   onToggleChecklistItem: (projectId: string, itemId: string) => void;
+  onOpenNewDeadline: (defaultDate?: string) => void;
+  onOpenEditDeadline: (item: DeadlineItem) => void;
+  onToggleDeadlineComplete: (deadlineId: string) => void;
+  onDeleteDeadline: (deadlineId: string) => void;
   onEnterMiniMode: () => void;
   isElectron: boolean;
 }
@@ -163,6 +179,7 @@ const PROJECT_TARGET_OPTIONS = [15, 20, 30, 45, 60, 90, 120];
 export const TodayView: React.FC<TodayViewProps> = ({
   tasks,
   projects,
+  deadlines,
   sessions,
   leetcodeProblems,
   timetable,
@@ -189,7 +206,9 @@ export const TodayView: React.FC<TodayViewProps> = ({
   onSkipMissedDates,
   onMarkClassAttendance,
   onMarkAllDayStatus,
-  onQuickSwapSlotForDate,
+  onSaveTimetableOverride,
+  onDeleteTimetableOverride,
+  onOpenScheduleChange,
   onSaveCancellationRange,
   onDeleteCancellationRange,
   onUpdateClassTopic,
@@ -206,11 +225,16 @@ export const TodayView: React.FC<TodayViewProps> = ({
   onOpenManualLogProject,
   onAddChecklistItem,
   onToggleChecklistItem,
+  onOpenNewDeadline,
+  onOpenEditDeadline,
+  onToggleDeadlineComplete,
+  onDeleteDeadline,
   onEnterMiniMode,
   isElectron,
 }) => {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [confirmSkipTaskId, setConfirmSkipTaskId] = useState<string | null>(null);
+  const [showCompletedDeadlines, setShowCompletedDeadlines] = useState(false);
   const [editingTopicTaskId, setEditingTopicTaskId] = useState<string | null>(null);
   const [topicDraft, setTopicDraft] = useState<string>('');
   const [quickAddProjectId, setQuickAddProjectId] = useState<string | null>(null);
@@ -218,6 +242,9 @@ export const TodayView: React.FC<TodayViewProps> = ({
   const [quickChecklistTarget, setQuickChecklistTarget] = useState<number>(30);
   const [swappingSlotId, setSwappingSlotId] = useState<string | null>(null);
   const [swapSubjectCode, setSwapSubjectCode] = useState<string>('');
+  const [swapStartSlot, setSwapStartSlot] = useState<number>(2);
+  const [swapEndSlot, setSwapEndSlot] = useState<number>(2);
+  const [swapWithOccupied, setSwapWithOccupied] = useState<boolean>(true);
   const [swapEndDate, setSwapEndDate] = useState<string>('');
   const [cancelRangeModalOpen, setCancelRangeModalOpen] = useState(false);
   const [editingCancelRange, setEditingCancelRange] = useState<ClassCancellationRange | null>(null);
@@ -251,6 +278,32 @@ export const TodayView: React.FC<TodayViewProps> = ({
         .filter((s) => s.date === todayKey)
         .sort((a, b) => b.loggedAt.localeCompare(a.loggedAt)),
     [sessions, todayKey]
+  );
+
+  const deadlineSubjectByCode = useMemo(
+    () => new Map(timetable.subjects.map((s) => [s.code, s])),
+    [timetable.subjects]
+  );
+
+  const deadlineProjectById = useMemo(
+    () => new Map(projects.map((p) => [p.id, p])),
+    [projects]
+  );
+
+  const openDeadlines = useMemo(
+    () =>
+      deadlines
+        .filter((d) => !d.completed)
+        .sort((a, b) => a.dueDate.localeCompare(b.dueDate) || a.title.localeCompare(b.title)),
+    [deadlines]
+  );
+
+  const completedDeadlines = useMemo(
+    () =>
+      deadlines
+        .filter((d) => d.completed)
+        .sort((a, b) => (b.completedDate || b.dueDate).localeCompare(a.completedDate || a.dueDate)),
+    [deadlines]
   );
 
   const projectTaskIdSet = useMemo(() => {
@@ -1209,6 +1262,223 @@ export const TodayView: React.FC<TodayViewProps> = ({
         </div>
       </section>
 
+      {/* Upcoming Exams, Assignments & Deadlines */}
+      <section className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Flag className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              Exams &amp; Deadlines
+            </h2>
+            {openDeadlines.length > 0 && (
+              <span className="text-xs font-mono tabular-nums text-rose-700 dark:text-rose-400 font-medium">
+                {openDeadlines.length}
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            {completedDeadlines.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowCompletedDeadlines((prev) => !prev)}
+                className="px-2.5 py-1 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 rounded-lg transition-colors cursor-pointer"
+              >
+                {showCompletedDeadlines
+                  ? 'Hide completed'
+                  : `Completed (${completedDeadlines.length})`}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onOpenNewDeadline()}
+              className="inline-flex items-center gap-1 px-2.5 py-1 bg-white dark:bg-[#141923] hover:bg-slate-50 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Add Deadline</span>
+            </button>
+          </div>
+        </div>
+
+        {openDeadlines.length > 0 ? (
+          <div className="bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl divide-y divide-slate-100 dark:divide-slate-800/80 overflow-hidden">
+            {openDeadlines.map((item) => {
+              const typeMeta = DEADLINE_TYPE_META[item.type];
+              const countdown = getDeadlineCountdown(item.dueDate, todayKey);
+              const linkedSubject = item.subjectCode
+                ? deadlineSubjectByCode.get(item.subjectCode)
+                : undefined;
+              const linkedProject = item.projectId
+                ? deadlineProjectById.get(item.projectId)
+                : undefined;
+              const dotColor = linkedSubject?.color || linkedProject?.color || typeMeta.color;
+
+              const countdownColorClass =
+                countdown.urgency === 'overdue' || countdown.urgency === 'today'
+                  ? 'text-rose-700 dark:text-rose-400 font-semibold'
+                  : countdown.urgency === 'soon'
+                  ? 'text-amber-700 dark:text-amber-400 font-semibold'
+                  : 'text-slate-600 dark:text-slate-300 font-medium';
+
+              return (
+                <div
+                  key={item.id}
+                  className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-slate-50/70 dark:hover:bg-slate-800/30 transition-colors"
+                >
+                  <div className="flex items-start gap-3 min-w-0 flex-1">
+                    <button
+                      type="button"
+                      onClick={() => onToggleDeadlineComplete(item.id)}
+                      className="mt-0.5 text-slate-400 hover:text-teal-600 dark:hover:text-teal-400 transition-colors cursor-pointer shrink-0"
+                      aria-label={`Mark ${item.title} complete`}
+                      title="Mark completed"
+                    >
+                      <Circle className="w-4.5 h-4.5" />
+                    </button>
+
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span
+                          className="w-2 h-2 rounded-full shrink-0"
+                          style={{ backgroundColor: dotColor }}
+                        />
+                        <span className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                          {item.title}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 flex-wrap pl-4">
+                        <span className={`font-medium ${typeMeta.textClass}`}>
+                          {typeMeta.label}
+                        </span>
+                        {linkedSubject && (
+                          <>
+                            <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                              ·
+                            </span>
+                            <span className="font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                              {linkedSubject.code}
+                            </span>
+                            <span className="truncate">{linkedSubject.shortName}</span>
+                          </>
+                        )}
+                        {!linkedSubject && linkedProject && (
+                          <>
+                            <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                              ·
+                            </span>
+                            <span className="text-indigo-700 dark:text-indigo-400 font-medium truncate">
+                              {linkedProject.name}
+                            </span>
+                          </>
+                        )}
+                        <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                          ·
+                        </span>
+                        <span className="font-mono tabular-nums">
+                          {formatReadableDate(item.dueDate)}
+                        </span>
+                        {item.notes && (
+                          <>
+                            <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                              ·
+                            </span>
+                            <span className="truncate">{item.notes}</span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 pl-7 sm:pl-0 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => onOpenCalendarOnDate(item.dueDate)}
+                      className={`text-xs font-mono tabular-nums hover:underline cursor-pointer whitespace-nowrap ${countdownColorClass}`}
+                      title={`View ${formatReadableDate(item.dueDate)} in Calendar`}
+                    >
+                      {countdown.label}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => onOpenEditDeadline(item)}
+                      className="p-1.5 text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+                      aria-label={`Edit ${item.title}`}
+                      title="Edit deadline"
+                    >
+                      <Edit2 className="w-3.5 h-3.5" />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => onDeleteDeadline(item.id)}
+                      className="p-1.5 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 rounded-lg transition-colors cursor-pointer"
+                      aria-label={`Delete ${item.title}`}
+                      title="Delete deadline"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+            <span>
+              Track upcoming exams, assignments, quizzes, and lab submissions — linked to your subjects and calendar.
+            </span>
+            <button
+              type="button"
+              onClick={() => onOpenNewDeadline()}
+              className="font-medium text-teal-700 dark:text-teal-400 hover:underline cursor-pointer whitespace-nowrap self-start sm:self-auto"
+            >
+              + Add first deadline
+            </button>
+          </div>
+        )}
+
+        {showCompletedDeadlines && completedDeadlines.length > 0 && (
+          <div className="bg-slate-50/80 dark:bg-[#10151E] border border-slate-200/80 dark:border-slate-800 rounded-2xl divide-y divide-slate-100 dark:divide-slate-800/80 overflow-hidden">
+            {completedDeadlines.map((item) => {
+              const typeMeta = DEADLINE_TYPE_META[item.type];
+              return (
+                <div
+                  key={item.id}
+                  className="px-5 py-3 flex items-center justify-between gap-3 text-xs"
+                >
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
+                    <button
+                      type="button"
+                      onClick={() => onToggleDeadlineComplete(item.id)}
+                      className="text-teal-600 dark:text-teal-400 hover:text-slate-500 transition-colors cursor-pointer shrink-0"
+                      aria-label={`Reopen ${item.title}`}
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                    </button>
+                    <span className="line-through text-slate-400 dark:text-slate-500 truncate">
+                      {item.title}
+                    </span>
+                    <span className="text-slate-400 dark:text-slate-500 shrink-0">
+                      · {typeMeta.shortLabel} · {formatMonthDay(item.dueDate)}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onDeleteDeadline(item.id)}
+                    className="p-1 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer shrink-0"
+                    aria-label={`Delete ${item.title}`}
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
       {/* LeetCode Revisions Due Today (Spaced Repetition) */}
       {dueRevisions.length > 0 && (
         <section className="space-y-3">
@@ -1651,6 +1921,24 @@ export const TodayView: React.FC<TodayViewProps> = ({
                     Overall {overallAttendance.percentage}% ({overallAttendance.attended}/
                     {overallAttendance.conducted})
                   </span>
+                  <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                    ·
+                  </span>
+                  <span
+                    className={`text-xs font-medium ${
+                      overallAttendance.isSafe
+                        ? overallAttendance.safeToMiss > 0
+                          ? 'text-teal-700 dark:text-teal-400'
+                          : 'text-slate-600 dark:text-slate-300'
+                        : 'text-amber-700 dark:text-amber-400'
+                    }`}
+                  >
+                    {overallAttendance.isSafe
+                      ? overallAttendance.safeToMiss > 0
+                        ? `Safe to miss ${overallAttendance.safeToMiss}`
+                        : '0 skips left'
+                      : `Need ${overallAttendance.neededFor75} for 75%`}
+                  </span>
                 </>
               )}
             </div>
@@ -1734,6 +2022,21 @@ export const TodayView: React.FC<TodayViewProps> = ({
                   </button>
                 </>
               )}
+
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenScheduleChange({
+                    dateKey: checkInDateKey,
+                    tab: checkInSlots.length === 0 ? 'follow_day' : 'move_slot',
+                  })
+                }
+                className="inline-flex items-center gap-1 px-2.5 py-1 bg-white dark:bg-[#141923] hover:bg-teal-50 dark:hover:bg-teal-500/15 text-slate-700 hover:text-teal-700 dark:text-slate-300 dark:hover:text-teal-300 border border-slate-200 dark:border-slate-700 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                title="Follow another day's timetable (e.g. Saturday follows Tuesday) or move/swap a slot"
+              >
+                <CalendarClock className="w-3.5 h-3.5" />
+                <span>Day / Slot</span>
+              </button>
 
               <button
                 type="button"
@@ -1824,13 +2127,27 @@ export const TodayView: React.FC<TodayViewProps> = ({
                     .join(', ')}
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={onOpenTimetable}
-                className="font-medium underline hover:opacity-80 whitespace-nowrap cursor-pointer shrink-0"
-              >
-                Manage
-              </button>
+              <div className="flex items-center gap-3 shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onDeleteTimetableOverride(
+                      checkInActiveOverrides[checkInActiveOverrides.length - 1].id
+                    )
+                  }
+                  className="font-medium text-amber-800 dark:text-amber-300 hover:underline whitespace-nowrap cursor-pointer"
+                  title="Revert this temporary schedule change"
+                >
+                  Revert
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenTimetable}
+                  className="font-medium underline hover:opacity-80 whitespace-nowrap cursor-pointer"
+                >
+                  Manage
+                </button>
+              </div>
             </div>
           )}
 
@@ -2076,16 +2393,16 @@ export const TodayView: React.FC<TodayViewProps> = ({
                             if (isSwapping) {
                               setSwappingSlotId(null);
                             } else {
-                              const fallbackSubj =
-                                timetable.subjects.find((s) => s.code !== subj.code)?.code ||
-                                subj.code;
-                              setSwapSubjectCode(fallbackSubj);
+                              setSwapSubjectCode(subj.code);
+                              setSwapStartSlot(slot.startSlot);
+                              setSwapEndSlot(slot.endSlot);
+                              setSwapWithOccupied(true);
                               setSwapEndDate(checkInDateKey);
                               setSwappingSlotId(slot.id);
                             }
                           }}
-                          title="Temporarily swap this class slot for today or a few days"
-                          aria-label={`Swap ${subj.name} slot`}
+                          title="Move this class to another time slot or swap its subject"
+                          aria-label={`Move or swap ${subj.name} slot`}
                           className={`p-1.5 rounded-lg border transition-colors cursor-pointer ${
                             isSwapping
                               ? 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-600 text-slate-900 dark:text-white'
@@ -2148,82 +2465,189 @@ export const TodayView: React.FC<TodayViewProps> = ({
                       </div>
                     )}
 
-                    {/* Inline Quick Temporary Swap Panel */}
-                    {isSwapping && subj && (
-                      <form
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          if (!swapSubjectCode) return;
-                          onQuickSwapSlotForDate(
-                            checkInDateKey,
-                            slot,
-                            swapSubjectCode,
-                            swapEndDate || checkInDateKey
+                    {/* Inline Quick Move Slot / Swap Subject Panel */}
+                    {isSwapping && subj && (() => {
+                      const span = Math.max(1, slot.endSlot - slot.startSlot + 1);
+                      const validEnds = TIMETABLE_PERIODS.filter(
+                        (p) => p.slot >= swapStartSlot && p.slot <= getSlotBlockEndCap(swapStartSlot)
+                      );
+                      const isSameSlot =
+                        swapStartSlot === slot.startSlot && swapEndSlot === slot.endSlot;
+                      const occupying = isSameSlot
+                        ? []
+                        : checkInSlots.filter(
+                            (other) =>
+                              other.id !== slot.id &&
+                              other.startSlot <= swapEndSlot &&
+                              swapStartSlot <= other.endSlot
                           );
-                          setSwappingSlotId(null);
-                        }}
-                        className="pl-5.5 pt-2.5 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center gap-2 text-xs"
-                      >
-                        <span className="text-slate-500 dark:text-slate-400 font-medium">
-                          Swap slot to:
-                        </span>
-                        <select
-                          value={swapSubjectCode}
-                          onChange={(e) => setSwapSubjectCode(e.target.value)}
-                          className="bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:outline-none"
-                        >
-                          {timetable.subjects.map((s) => (
-                            <option key={s.code} value={s.code}>
-                              {s.code} — {s.shortName}
-                            </option>
-                          ))}
-                        </select>
+                      const canSwapTwo = occupying.length === 1;
 
-                        <label className="inline-flex items-center gap-1.5 text-slate-500 dark:text-slate-400">
-                          <span>Until</span>
-                          <input
-                            type="date"
-                            min={checkInDateKey}
-                            value={swapEndDate}
-                            onChange={(e) => setSwapEndDate(e.target.value)}
-                            className="bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-1 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:outline-none"
-                          />
-                        </label>
+                      return (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            if (!swapSubjectCode) return;
+                            const override = createMoveOrSwapSlotOverride({
+                              startDate: checkInDateKey,
+                              endDate: swapEndDate || checkInDateKey,
+                              sourceSlot: slot,
+                              targetStartSlot: swapStartSlot,
+                              targetEndSlot: swapEndSlot,
+                              targetSubjectCode: swapSubjectCode,
+                              swapWithOccupied: canSwapTwo && swapWithOccupied,
+                              config: timetable,
+                            });
+                            onSaveTimetableOverride(override);
+                            setSwappingSlotId(null);
+                          }}
+                          className="pl-5.5 pt-2.5 border-t border-slate-100 dark:border-slate-800/80 space-y-2 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-slate-500 dark:text-slate-400 font-medium">
+                              Move / Change:
+                            </span>
+                            <select
+                              value={swapStartSlot}
+                              onChange={(e) => {
+                                const nextStart = Number(e.target.value);
+                                setSwapStartSlot(nextStart);
+                                setSwapEndSlot(clampEndSlotForSpan(nextStart, span));
+                              }}
+                              aria-label="Target start slot"
+                              className="bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-1.5 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:outline-none"
+                            >
+                              {TIMETABLE_PERIODS.map((p) => {
+                                const occ = checkInSlots.find(
+                                  (other) =>
+                                    other.id !== slot.id &&
+                                    p.slot >= other.startSlot &&
+                                    p.slot <= other.endSlot
+                                );
+                                return (
+                                  <option key={p.slot} value={p.slot}>
+                                    {p.label} ({p.start})
+                                    {occ
+                                      ? ` · ${
+                                          subjectByCode.get(occ.subjectCode)?.shortName ||
+                                          occ.subjectCode
+                                        }`
+                                      : ' · free'}
+                                  </option>
+                                );
+                              })}
+                            </select>
 
-                        <button
-                          type="submit"
-                          className="px-3 py-1.5 bg-teal-700 hover:bg-teal-600 text-white font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap"
-                        >
-                          Apply Swap
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setSwappingSlotId(null)}
-                          className="px-2 py-1.5 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer"
-                        >
-                          Cancel
-                        </button>
-                      </form>
-                    )}
+                            {validEnds.length > 1 && (
+                              <select
+                                value={swapEndSlot}
+                                onChange={(e) => setSwapEndSlot(Number(e.target.value))}
+                                aria-label="Target end slot"
+                                className="bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-1.5 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:outline-none"
+                              >
+                                {validEnds.map((p) => (
+                                  <option key={p.slot} value={p.slot}>
+                                    to {p.label} ({p.end})
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+
+                            <select
+                              value={swapSubjectCode}
+                              onChange={(e) => setSwapSubjectCode(e.target.value)}
+                              aria-label="Subject"
+                              className="bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-100 focus:outline-none"
+                            >
+                              {timetable.subjects.map((s) => (
+                                <option key={s.code} value={s.code}>
+                                  {s.code} — {s.shortName}
+                                </option>
+                              ))}
+                            </select>
+
+                            <label className="inline-flex items-center gap-1.5 text-slate-500 dark:text-slate-400">
+                              <span>Until</span>
+                              <input
+                                type="date"
+                                min={checkInDateKey}
+                                value={swapEndDate}
+                                onChange={(e) => setSwapEndDate(e.target.value)}
+                                className="bg-slate-50 dark:bg-[#0D1117] border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-1 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:outline-none"
+                              />
+                            </label>
+
+                            <button
+                              type="submit"
+                              className="px-3 py-1.5 bg-teal-700 hover:bg-teal-600 text-white font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                            >
+                              {canSwapTwo && swapWithOccupied
+                                ? 'Swap Slots'
+                                : isSameSlot
+                                ? 'Apply Change'
+                                : 'Move Slot'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setSwappingSlotId(null)}
+                              className="px-2 py-1.5 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+
+                          {canSwapTwo && (
+                            <label className="inline-flex items-center gap-1.5 text-amber-800 dark:text-amber-300 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={swapWithOccupied}
+                                onChange={(e) => setSwapWithOccupied(e.target.checked)}
+                                className="rounded accent-teal-600"
+                              />
+                              <span>
+                                Swap places with{' '}
+                                <span className="font-semibold">
+                                  {subjectByCode.get(occupying[0].subjectCode)?.shortName ||
+                                    occupying[0].subjectCode}
+                                </span>{' '}
+                                (moves it to {formatSlotTimeRange(slot.startSlot, slot.endSlot)})
+                              </span>
+                            </label>
+                          )}
+                        </form>
+                      );
+                    })()}
                   </div>
                 );
               })}
             </div>
           ) : (
-            <div className="bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl px-5 py-4 space-y-2">
+            <div className="bg-white dark:bg-[#141923] border border-slate-200 dark:border-slate-800 rounded-2xl px-5 py-4 space-y-2.5">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
                   {checkInDateKey === todayKey
                     ? 'No college classes scheduled today. Attendance check-in unlocks automatically Monday–Friday.'
                     : `No college classes scheduled on ${formatReadableDate(checkInDateKey)}.`}
                 </span>
-                <button
-                  type="button"
-                  onClick={onOpenTimetable}
-                  className="text-xs font-medium text-teal-700 dark:text-teal-400 hover:underline whitespace-nowrap cursor-pointer self-start sm:self-auto"
-                >
-                  Open Timetable &amp; Attendance
-                </button>
+                <div className="flex items-center gap-3 flex-wrap self-start sm:self-auto">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenScheduleChange({ dateKey: checkInDateKey, tab: 'follow_day' })
+                    }
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-teal-50 hover:bg-teal-100 dark:bg-teal-500/15 dark:hover:bg-teal-500/25 text-teal-800 dark:text-teal-300 border border-teal-200 dark:border-teal-500/35 text-xs font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <CalendarClock className="w-3.5 h-3.5" />
+                    <span>Follow another day&apos;s timetable</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onOpenTimetable}
+                    className="text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 hover:underline whitespace-nowrap cursor-pointer"
+                  >
+                    Open Timetable
+                  </button>
+                </div>
               </div>
               {mondayPreviewSlots.length > 0 && (
                 <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-2 flex-wrap">
